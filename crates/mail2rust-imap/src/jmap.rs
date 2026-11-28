@@ -179,6 +179,9 @@ impl JmapClient {
     /// Connect and discover the JMAP session object and primary mail account.
     pub fn connect(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         info!(session_url = %self.session_url, "Discovering JMAP Session");
+        let session_target = parse_and_validate_http_request("GET", &self.session_url, Some(&self.token))
+            .map_err(|e| JmapError::SessionError(format!("Invalid JMAP session URL: {}", e)))?;
+
         let (status, body) = http_request("GET", &self.session_url, Some(&self.token), None)
             .map_err(|e| JmapError::NetworkError(e.to_string()))?;
 
@@ -189,9 +192,10 @@ impl JmapClient {
         let session: JmapSession = serde_json::from_str(&body)
             .map_err(|e| JmapError::SessionError(format!("Failed to parse session JSON: {} (Body: {})", e, body)))?;
 
-        // Validate discovered apiUrl before storing session so hostile redirects fail fast.
-        parse_and_validate_http_request("POST", &session.api_url, Some(&self.token))
+        // Validate discovered apiUrl against the session URL (forbid https->http downgrade & cross-origin redirects).
+        let api_target = parse_and_validate_http_request("POST", &session.api_url, Some(&self.token))
             .map_err(|e| JmapError::SessionError(format!("Invalid apiUrl in JMAP session: {}", e)))?;
+        validate_session_api_target(&session_target, &api_target).map_err(JmapError::SessionError)?;
 
         // Resolve primary mail account id
         let primary_id = session
@@ -715,11 +719,19 @@ fn parse_and_validate_http_request<'a>(
         .into());
     }
 
-    let (host_header, connect_addr) = if is_ipv6_bracketed || host.contains(':') {
-        (format!("[{}]", host), format!("[{}]:{}", host, port))
+    let default_port = if is_https { 443 } else { 80 };
+    let is_ipv6 = is_ipv6_bracketed || host.contains(':');
+    let host_only = if is_ipv6 {
+        format!("[{}]", host)
     } else {
-        (host.to_string(), format!("{}:{}", host, port))
+        host.to_string()
     };
+    let host_header = if port == default_port {
+        host_only.clone()
+    } else {
+        format!("{}:{}", host_only, port)
+    };
+    let connect_addr = format!("{}:{}", host_only, port);
 
     Ok(ValidatedHttpTarget {
         is_https,
@@ -731,9 +743,136 @@ fn parse_and_validate_http_request<'a>(
     })
 }
 
+fn validate_session_api_target(session: &ValidatedHttpTarget<'_>, api: &ValidatedHttpTarget<'_>) -> Result<(), String> {
+    if session.is_https && !api.is_https {
+        return Err(format!(
+            "Refusing JMAP session apiUrl downgrade from https:// to http:// (host '{}')",
+            api.host
+        ));
+    }
+    if !session.host.eq_ignore_ascii_case(api.host) {
+        return Err(format!(
+            "Refusing cross-origin JMAP apiUrl host '{}' (expected session host '{}')",
+            api.host, session.host
+        ));
+    }
+    let port_allowed = if session.is_https == api.is_https {
+        session.port == api.port
+    } else {
+        // Allow http:// -> https:// upgrade on same port or standard 80 -> 443.
+        session.port == api.port || (session.port == 80 && api.port == 443)
+    };
+    if !port_allowed {
+        return Err(format!(
+            "Refusing cross-origin JMAP apiUrl port {} (expected session port {})",
+            api.port, session.port
+        ));
+    }
+    Ok(())
+}
+
+fn connect_tcp_with_timeout(
+    connect_addr: &str,
+    total_timeout: std::time::Duration,
+) -> Result<TcpStream, Box<dyn std::error::Error>> {
+    use std::net::ToSocketAddrs;
+    use std::time::{Duration, Instant};
+
+    let mut addrs: Vec<_> = connect_addr.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(format!("No IP addresses resolved for {}", connect_addr).into());
+    }
+    // Prefer IPv4 before IPv6 so dual-stack localhost doesn't stall on an unbound [::1] listener.
+    addrs.sort_by_key(|a| !a.is_ipv4());
+    addrs.dedup();
+
+    let deadline = Instant::now() + total_timeout;
+    let mut last_err = None;
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let remaining_addrs = (addrs.len() - idx) as u32;
+        let per_try = (remaining / remaining_addrs)
+            .max(Duration::from_millis(250))
+            .min(remaining);
+        match TcpStream::connect_timeout(addr, per_try) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    Err(match last_err {
+        Some(e) => Box::new(e),
+        None => format!("Timed out connecting to {}", connect_addr).into(),
+    })
+}
+
+fn parse_http_status_line(header_part: &str) -> Result<u16, String> {
+    let status_line = header_part
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| "Malformed HTTP response: empty status line".to_string())?;
+
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| format!("Malformed HTTP status line: '{}'", status_line))?;
+    if !version.starts_with("HTTP/") || version.len() <= 5 {
+        return Err(format!("Malformed HTTP version in status line: '{}'", status_line));
+    }
+    let code_str = parts
+        .next()
+        .ok_or_else(|| format!("Malformed HTTP status line (missing status code): '{}'", status_line))?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Malformed HTTP status code in status line: '{}'", status_line));
+    }
+    let code: u16 = code_str
+        .parse()
+        .map_err(|_| format!("Invalid HTTP status code: '{}'", code_str))?;
+    if !(100..=599).contains(&code) {
+        return Err(format!("Out-of-range HTTP status code: {}", code));
+    }
+    Ok(code)
+}
+
+fn is_chunked_body_complete(body: &[u8]) -> bool {
+    let mut rest = body;
+    while let Some(nl) = find_subsequence(rest, b"\r\n") {
+        let Ok(size_line) = std::str::from_utf8(&rest[..nl]) else {
+            return false;
+        };
+        let hex_str = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(hex_str, 16) else {
+            return false;
+        };
+        let Some(data_start) = nl.checked_add(2) else {
+            return false;
+        };
+        if size == 0 {
+            let trailer = &rest[data_start..];
+            return trailer == b"\r\n"
+                || trailer.starts_with(b"\r\n")
+                || find_subsequence(trailer, b"\r\n\r\n").is_some();
+        }
+        let Some(next) = data_start.checked_add(size).and_then(|v| v.checked_add(2)) else {
+            return false;
+        };
+        if next > rest.len() {
+            return false;
+        }
+        rest = &rest[next..];
+    }
+    false
+}
+
 fn read_http_response<R: Read>(stream: &mut R, max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut raw_response = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut header_info: Option<(usize, usize)> = None;
     let mut expected_total_len = None;
     let mut is_chunked = false;
 
@@ -747,35 +886,39 @@ fn read_http_response<R: Read>(stream: &mut R, max_bytes: usize) -> Result<Vec<u
         }
         raw_response.extend_from_slice(&buf[..n]);
 
-        if expected_total_len.is_none() {
+        if header_info.is_none() {
             let header_split = find_subsequence(&raw_response, b"\r\n\r\n")
                 .map(|idx| (idx, 4usize))
                 .or_else(|| find_subsequence(&raw_response, b"\n\n").map(|idx| (idx, 2usize)));
 
             if let Some((header_end, sep_len)) = header_split {
+                header_info = Some((header_end, sep_len));
                 let header_part = String::from_utf8_lossy(&raw_response[..header_end]);
+                let mut parsed_cl = None;
                 for line in header_part.lines() {
                     let lower = line.to_ascii_lowercase();
-                    if lower.starts_with("content-length:") {
-                        if let Some(val_str) = line.split(':').nth(1)
-                            && let Ok(cl) = val_str.trim().parse::<usize>()
-                        {
-                            let total = header_end
-                                .checked_add(sep_len)
-                                .and_then(|v| v.checked_add(cl))
-                                .ok_or_else(|| "HTTP Content-Length overflow".to_string())?;
-                            if total > max_bytes {
-                                return Err(format!(
-                                    "HTTP response Content-Length ({} bytes total) exceeds maximum allowed size of {} bytes",
-                                    total, max_bytes
-                                )
-                                .into());
-                            }
-                            expected_total_len = Some(total);
-                        }
-                    } else if lower.contains("transfer-encoding: chunked") {
+                    if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
                         is_chunked = true;
+                    } else if lower.starts_with("content-length:")
+                        && let Some(val_str) = line.split(':').nth(1)
+                        && let Ok(cl) = val_str.trim().parse::<usize>()
+                    {
+                        let total = header_end
+                            .checked_add(sep_len)
+                            .and_then(|v| v.checked_add(cl))
+                            .ok_or_else(|| "HTTP Content-Length overflow".to_string())?;
+                        if total > max_bytes {
+                            return Err(format!(
+                                "HTTP response Content-Length ({} bytes total) exceeds maximum allowed size of {} bytes",
+                                total, max_bytes
+                            )
+                            .into());
+                        }
+                        parsed_cl = Some(total);
                     }
+                }
+                if !is_chunked {
+                    expected_total_len = parsed_cl;
                 }
             }
         }
@@ -786,7 +929,10 @@ fn read_http_response<R: Read>(stream: &mut R, max_bytes: usize) -> Result<Vec<u
             break;
         }
 
-        if is_chunked && raw_response.ends_with(b"0\r\n\r\n") {
+        if is_chunked
+            && let Some((header_end, sep_len)) = header_info
+            && is_chunked_body_complete(&raw_response[header_end + sep_len..])
+        {
             break;
         }
     }
@@ -802,15 +948,15 @@ fn http_request(
     json_body: Option<&str>,
 ) -> Result<(u16, String), Box<dyn std::error::Error>> {
     let target = parse_and_validate_http_request(method, url_str, auth_bearer)?;
-    let _ = target.port;
 
-    let tcp_stream = TcpStream::connect(&target.connect_addr)?;
+    let tcp_stream = connect_tcp_with_timeout(&target.connect_addr, std::time::Duration::from_secs(15))?;
     tcp_stream.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
     tcp_stream.set_write_timeout(Some(std::time::Duration::from_secs(20)))?;
 
     let mut stream: Box<dyn ReadWrite> = if target.is_https {
         let connector = TlsConnector::builder().build()?;
-        let tls_stream = connector.connect(target.host, tcp_stream)?;
+        let sni_host = crate::strip_ipv6_brackets(target.host);
+        let tls_stream = connector.connect(sni_host, tcp_stream)?;
         Box::new(tls_stream)
     } else {
         Box::new(tcp_stream)
@@ -845,33 +991,25 @@ fn http_request(
 
     let raw_response = read_http_response(&mut stream, MAX_HTTP_RESPONSE_BYTES)?;
 
-    let resp_str = String::from_utf8_lossy(&raw_response);
-    let (header_part, body_part) = match resp_str.find("\r\n\r\n") {
-        Some(idx) => (&resp_str[..idx], &resp_str[idx + 4..]),
-        None => match resp_str.find("\n\n") {
-            Some(idx) => (&resp_str[..idx], &resp_str[idx + 2..]),
-            None => ("", resp_str.as_ref()),
-        },
-    };
+    let (header_end, sep_len) = find_subsequence(&raw_response, b"\r\n\r\n")
+        .map(|idx| (idx, 4usize))
+        .or_else(|| find_subsequence(&raw_response, b"\n\n").map(|idx| (idx, 2usize)))
+        .ok_or_else(|| "Malformed HTTP response: missing header terminator".to_string())?;
 
-    let status_code: u16 = header_part
-        .lines()
-        .next()
-        .and_then(|line| {
-            let mut parts = line.split_whitespace();
-            parts.next(); // HTTP/1.1
-            parts.next().and_then(|c| c.parse().ok())
-        })
-        .unwrap_or(200);
+    let header_part = String::from_utf8_lossy(&raw_response[..header_end]);
+    let body_bytes = &raw_response[header_end + sep_len..];
 
-    let is_chunked = header_part
-        .lines()
-        .any(|line| line.to_lowercase().contains("transfer-encoding: chunked"));
+    let status_code = parse_http_status_line(&header_part)?;
+
+    let is_chunked = header_part.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
 
     let final_body = if is_chunked {
-        decode_chunked_body(body_part)
+        decode_chunked_body(body_bytes)?
     } else {
-        body_part.to_string()
+        String::from_utf8_lossy(body_bytes).into_owned()
     };
 
     Ok((status_code, final_body))
@@ -881,39 +1019,65 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-fn decode_chunked_body(body: &str) -> String {
-    let mut out = String::new();
+fn decode_chunked_body(body: &[u8]) -> Result<String, String> {
+    let mut out = Vec::new();
     let mut rest = body;
+    let mut saw_terminator = false;
+
     while !rest.is_empty() {
-        if let Some(nl) = rest.find("\r\n") {
-            let hex_str = rest[..nl].trim();
-            if let Ok(size) = usize::from_str_radix(hex_str, 16) {
-                if size == 0 {
-                    break;
-                }
-                let data_start = nl + 2;
-                if data_start + size <= rest.len() {
-                    out.push_str(&rest[data_start..data_start + size]);
-                    let next = data_start + size + 2;
-                    if next <= rest.len() {
-                        rest = &rest[next..];
-                    } else {
-                        break;
-                    }
-                } else {
-                    out.push_str(&rest[data_start..]);
-                    break;
-                }
-            } else {
-                out.push_str(rest);
-                break;
-            }
-        } else {
-            out.push_str(rest);
+        let nl = find_subsequence(rest, b"\r\n")
+            .ok_or_else(|| "Malformed HTTP chunked body: missing CRLF after chunk size".to_string())?;
+        let size_line = std::str::from_utf8(&rest[..nl])
+            .map_err(|_| "Malformed HTTP chunked body: non-UTF8 chunk size line".to_string())?;
+        let hex_str = size_line.split(';').next().unwrap_or("").trim();
+        if hex_str.is_empty() {
+            return Err("Malformed HTTP chunked body: empty chunk size".to_string());
+        }
+        let size = usize::from_str_radix(hex_str, 16)
+            .map_err(|_| format!("Malformed HTTP chunked body: invalid hex chunk size '{}'", hex_str))?;
+
+        let data_start = nl
+            .checked_add(2)
+            .ok_or_else(|| "HTTP chunked body offset overflow".to_string())?;
+
+        if size == 0 {
+            saw_terminator = true;
             break;
         }
+
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or_else(|| "HTTP chunked body size overflow".to_string())?;
+        if data_end > rest.len() {
+            return Err("Malformed HTTP chunked body: truncated chunk payload".to_string());
+        }
+        let next_total = out
+            .len()
+            .checked_add(size)
+            .ok_or_else(|| "HTTP chunked body decoded size overflow".to_string())?;
+        if next_total > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!(
+                "HTTP chunked body exceeded maximum allowed size of {} bytes",
+                MAX_HTTP_RESPONSE_BYTES
+            ));
+        }
+
+        out.extend_from_slice(&rest[data_start..data_end]);
+
+        let next = data_end
+            .checked_add(2)
+            .ok_or_else(|| "HTTP chunked body trailer offset overflow".to_string())?;
+        if next > rest.len() || &rest[data_end..next] != b"\r\n" {
+            return Err("Malformed HTTP chunked body: missing CRLF after chunk payload".to_string());
+        }
+        rest = &rest[next..];
     }
-    out
+
+    if !saw_terminator {
+        return Err("Malformed HTTP chunked body: missing terminating 0-length chunk".to_string());
+    }
+
+    Ok(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 #[cfg(test)]
@@ -1252,5 +1416,128 @@ mod tests {
         assert!(!rendered.contains("fmu1-top-secret-jmap-token"));
         assert!(rendered.contains("<REDACTED>"));
         assert!(rendered.contains("https://api.fastmail.com/jmap/session"));
+    }
+
+    #[test]
+    fn test_decode_chunked_body_multibyte_utf8_and_overflow_safety() {
+        // Split 4-byte emoji '🚀' (F0 9F 9A 80) and 2-byte 'é' (C3 A9) mid-codepoint across chunks
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"3\r\n");
+        raw.extend_from_slice(&[b'{', b'"', 0xC3]); // first byte of 'é'
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(b"3\r\n");
+        raw.extend_from_slice(&[0xA9, 0xF0, 0x9F]); // second byte of 'é' + first 2 bytes of '🚀'
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(b"4;ext=val\r\n");
+        raw.extend_from_slice(&[0x9A, 0x80, b'"', b'}']); // remaining 2 bytes of '🚀'
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let decoded = decode_chunked_body(&raw).expect("split multibyte UTF-8 must decode cleanly");
+        assert_eq!(decoded, "{\"é🚀\"}");
+
+        // Overflowing chunk size must return Err without panicking
+        let overflow = b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(decode_chunked_body(overflow).is_err());
+
+        // Truncated / unterminated / malformed chunked bodies must return Err
+        assert!(decode_chunked_body(b"10\r\nshort").is_err());
+        assert!(decode_chunked_body(b"zzzz\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"3\r\nabc\r\n").is_err());
+    }
+
+    #[test]
+    fn test_jmap_session_forbids_downgrade_and_cross_origin_api_url() {
+        let https_sess = parse_and_validate_http_request("GET", "https://api.fastmail.com/jmap/session", Some("tok"))
+            .expect("valid session url");
+
+        // 1. https -> http downgrade to loopback SSRF must be rejected
+        let http_loopback =
+            parse_and_validate_http_request("POST", "http://127.0.0.1:8080/steal", Some("tok")).expect("loopback ok");
+        let err = validate_session_api_target(&https_sess, &http_loopback)
+            .expect_err("https -> http downgrade must be rejected");
+        assert!(err.contains("downgrade"), "unexpected error: {err}");
+
+        // 2. Cross-origin HTTPS host must be rejected
+        let evil_https =
+            parse_and_validate_http_request("POST", "https://evil.example.com/jmap/api", Some("tok")).unwrap();
+        let err2 =
+            validate_session_api_target(&https_sess, &evil_https).expect_err("cross-origin host must be rejected");
+        assert!(err2.contains("cross-origin"), "unexpected error: {err2}");
+
+        // 3. Cross-origin port must be rejected
+        let wrong_port =
+            parse_and_validate_http_request("POST", "https://api.fastmail.com:8443/jmap/api", Some("tok")).unwrap();
+        let err3 =
+            validate_session_api_target(&https_sess, &wrong_port).expect_err("cross-origin port must be rejected");
+        assert!(err3.contains("port"), "unexpected error: {err3}");
+
+        // 4. Same origin succeeds
+        let good_api =
+            parse_and_validate_http_request("POST", "https://api.fastmail.com/jmap/api/", Some("tok")).unwrap();
+        assert!(validate_session_api_target(&https_sess, &good_api).is_ok());
+
+        // 5. End-to-end mock server returning cross-origin apiUrl is rejected during connect()
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let evil_session = serde_json::json!({
+                "apiUrl": format!("http://127.0.0.1:{}/jmap/api", port.wrapping_add(1)),
+                "primaryAccounts": { "urn:ietf:params:jmap:mail": "acc_1" },
+                "accounts": { "acc_1": { "name": "a@b.com", "isPersonal": true } }
+            });
+            let body = evil_session.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).unwrap();
+            socket.flush().unwrap();
+        });
+
+        let mut client = JmapClient::new(&format!("http://127.0.0.1:{}/jmap/session", port), "tok");
+        let conn_err = client
+            .connect()
+            .expect_err("cross-origin apiUrl port must fail connect()");
+        assert!(conn_err.to_string().contains("port"), "unexpected error: {conn_err}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_jmap_host_header_port_ipv6_and_malformed_status_rejection() {
+        let t_default_https =
+            parse_and_validate_http_request("GET", "https://api.fastmail.com/jmap/session", Some("tok")).unwrap();
+        assert_eq!(t_default_https.host_header, "api.fastmail.com");
+
+        let t_custom_port =
+            parse_and_validate_http_request("GET", "https://api.fastmail.com:8443/jmap/session", Some("tok")).unwrap();
+        assert_eq!(t_custom_port.host_header, "api.fastmail.com:8443");
+
+        let t_ipv6_port =
+            parse_and_validate_http_request("GET", "http://[::1]:8080/jmap/session", Some("tok")).unwrap();
+        assert_eq!(t_ipv6_port.host_header, "[::1]:8080");
+        assert_eq!(t_ipv6_port.connect_addr, "[::1]:8080");
+
+        let t_ipv6_default = parse_and_validate_http_request("GET", "http://[::1]/jmap/session", Some("tok")).unwrap();
+        assert_eq!(t_ipv6_default.host_header, "[::1]");
+        assert_eq!(t_ipv6_default.connect_addr, "[::1]:80");
+
+        // Malformed HTTP status lines must be rejected (never default to 200)
+        assert_eq!(parse_http_status_line("HTTP/1.1 200 OK").unwrap(), 200);
+        assert_eq!(parse_http_status_line("HTTP/1.0 401 Unauthorized").unwrap(), 401);
+        assert!(parse_http_status_line("").is_err());
+        assert!(parse_http_status_line("GARBAGE").is_err());
+        assert!(parse_http_status_line("NOTHTTP 200 OK").is_err());
+        assert!(parse_http_status_line("HTTP/1.1 abc OK").is_err());
+        assert!(parse_http_status_line("HTTP/1.1 999 Weird").is_err());
     }
 }

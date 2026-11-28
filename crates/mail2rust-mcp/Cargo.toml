@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Model Context Protocol (MCP) server for mail2rust email migration, forensic analysis, and PST conversion"
 
 [[bin]]

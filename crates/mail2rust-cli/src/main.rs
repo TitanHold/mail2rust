@@ -330,6 +330,7 @@ enum Commands {
         oauth_token: Option<String>,
         #[arg(long, alias = "disable-tls")]
         no_tls: bool,
+        /// Deprecated compatibility flag (strict TLS certificate validation is always enforced)
         #[arg(long)]
         insecure: bool,
         #[arg(short, long)]
@@ -426,7 +427,7 @@ enum Commands {
         #[arg(long)]
         no_dst_tls: bool,
 
-        /// Accept self-signed / insecure TLS certificates
+        /// Deprecated compatibility flag (strict TLS certificate validation is always enforced)
         #[arg(long)]
         insecure: bool,
         /// Specific folders to migrate (comma-separated or repeated)
@@ -549,6 +550,9 @@ enum Commands {
         /// Allow mutating and disk-writing MCP actions (convert, split, merge, audit CSV, nk2 edit, office addins toggle, attach extract/strip) when confirm_destructive=true
         #[arg(long)]
         allow_mutating: bool,
+        /// Allow read-only tools and dry_run=true previews of mutating tools, while rejecting all live writes (-32003)
+        #[arg(long)]
+        dry_run_only: bool,
     },
     /// Inspect or safely edit Outlook AutoComplete (.NK2 / Stream_Autocomplete_*.dat)
     Nk2 {
@@ -882,7 +886,12 @@ fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     let command = cli.command.as_ref().unwrap_or(&default_gui);
 
-    if let Commands::Mcp { tools, allow_mutating } = command {
+    if let Commands::Mcp {
+        tools,
+        allow_mutating,
+        dry_run_only,
+    } = command
+    {
         if *tools {
             println!(
                 "{}",
@@ -897,11 +906,7 @@ fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .with_env_filter(filter)
             .init();
 
-        let policy = if *allow_mutating {
-            mail2rust_mcp::PolicyMode::AllowMutating
-        } else {
-            mail2rust_mcp::PolicyMode::ReadOnlyOnly
-        };
+        let policy = mail2rust_mcp::PolicyMode::from_flags(*allow_mutating, *dry_run_only);
         mail2rust_mcp::run_stdio_server_with_policy(policy)?;
         return Ok(());
     }
@@ -1939,22 +1944,21 @@ fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let tokens = mail2rust_imap::exchange_code_for_token(prov, client_id, client_secret, &code, &redirect_uri)?;
 
             println!("\nTokens Acquired Successfully!");
-            println!(
-                "Access Token:  {}...",
-                &tokens.access_token[..tokens.access_token.len().min(24)]
-            );
+            println!("Access Token:  {}", redact_token_preview(&tokens.access_token));
             if let Some(ref rt) = tokens.refresh_token {
-                println!("Refresh Token: {}...", &rt[..rt.len().min(24)]);
+                println!("Refresh Token: {}", redact_token_preview(rt));
             }
 
             let cache_file = output.clone().unwrap_or_else(|| PathBuf::from("mail2rust-oauth.json"));
             tokens.save_to_file(&cache_file)?;
-            println!("\nSaved token cache to: {}", cache_file.display());
-            println!("\nTo ingest emails using this token, run:");
+            println!("\nSaved token cache (0600) to: {}", cache_file.display());
             println!(
-                "  mail2rust imap --host {} --username <YOUR_EMAIL> --auth-method xoauth2 --oauth-token \"{}\" -o mailbox.pst\n",
-                prov.default_imap_host(),
-                tokens.access_token
+                "\nTo ingest emails using the saved token, read `access_token` from {} and run:",
+                cache_file.display()
+            );
+            println!(
+                "  mail2rust imap --host {} --username <YOUR_EMAIL> --auth-method xoauth2 --oauth-token \"<ACCESS_TOKEN>\" -o mailbox.pst\n",
+                prov.default_imap_host()
             );
             println!("======================================================================\n");
         }
@@ -3323,6 +3327,15 @@ fn truncate_utf8(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn redact_token_preview(token: &str) -> String {
+    let char_count = token.chars().count();
+    if char_count <= 8 {
+        return "<REDACTED>".to_string();
+    }
+    let prefix: String = token.chars().take(4).collect();
+    format!("{prefix}...<REDACTED> ({char_count} chars)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3390,5 +3403,51 @@ mod tests {
         assert!(require_mutating_cli(false, false, "nk2 edit").is_err());
         assert!(require_mutating_cli(true, false, "nk2 edit").is_ok());
         assert!(require_mutating_cli(false, true, "nk2 edit").is_ok());
+    }
+
+    #[test]
+    fn cli_mcp_dry_run_only_flag_and_precedence() {
+        let cli_dry = Cli::try_parse_from(["mail2rust", "mcp", "--dry-run-only"]).unwrap();
+        match cli_dry.command {
+            Some(Commands::Mcp {
+                tools,
+                allow_mutating,
+                dry_run_only,
+            }) => {
+                assert!(!tools);
+                assert!(!allow_mutating);
+                assert!(dry_run_only);
+                assert_eq!(
+                    mail2rust_mcp::PolicyMode::from_flags(allow_mutating, dry_run_only),
+                    mail2rust_mcp::PolicyMode::DryRunOnly
+                );
+            }
+            _ => panic!("expected Commands::Mcp"),
+        }
+
+        let cli_both = Cli::try_parse_from(["mail2rust", "mcp", "--allow-mutating", "--dry-run-only"]).unwrap();
+        match cli_both.command {
+            Some(Commands::Mcp {
+                allow_mutating,
+                dry_run_only,
+                ..
+            }) => {
+                assert_eq!(
+                    mail2rust_mcp::PolicyMode::from_flags(allow_mutating, dry_run_only),
+                    mail2rust_mcp::PolicyMode::DryRunOnly
+                );
+            }
+            _ => panic!("expected Commands::Mcp"),
+        }
+    }
+
+    #[test]
+    fn redact_token_preview_never_exposes_secret() {
+        let secret = "ya29.super-secret-oauth-token-1234567890";
+        let preview = redact_token_preview(secret);
+        assert!(!preview.contains("super-secret"));
+        assert!(preview.contains("<REDACTED>"));
+        assert_eq!(redact_token_preview("short"), "<REDACTED>");
+        assert!(redact_token_preview("🔐🔑🔒🚀extra-secret-value").contains("<REDACTED>"));
     }
 }

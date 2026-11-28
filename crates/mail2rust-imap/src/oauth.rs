@@ -237,8 +237,11 @@ impl OAuthProvider {
                     - Port:     1143\n\
                     - Username: your Proton email (e.g. user@proton.me)\n\
                     - Password: 16-character Bridge password generated in the app\n\
-                 3. In Mail2Rust, always add '--insecure' for Bridge's local TLS cert:\n\
-                    mail2rust imap --host 127.0.0.1 --port 1143 --username user@proton.me --password \"xxxx xxxx xxxx xxxx\" --insecure -o proton.pst\n\
+                 3. Connect to Proton Mail Bridge over local loopback (strict TLS verification is enforced):\n\
+                    - With Bridge's local TLS certificate installed in your OS trust store:\n\
+                      mail2rust imap --host 127.0.0.1 --port 1143 --username user@proton.me --password \"xxxx xxxx xxxx xxxx\" -o proton.pst\n\
+                    - Or for loopback-only local plaintext Bridge mode (127.0.0.1/localhost only):\n\
+                      mail2rust imap --host 127.0.0.1 --port 1143 --no-tls --username user@proton.me --password \"xxxx xxxx xxxx xxxx\" -o proton.pst\n\
                  4. In the GUI: Click the 'Proton (Bridge)' preset in the IMAP dialog."
             }
             OAuthProvider::Apple => {
@@ -295,10 +298,28 @@ impl fmt::Debug for OAuthTokenResponse {
 }
 
 impl OAuthTokenResponse {
-    /// Saves the token data to a secure local JSON file.
+    /// Saves the token data to a secure local JSON file (`0600` permissions on Unix).
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)
+        let path = path.as_ref();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, json)
+        }
     }
 
     /// Loads token data from a previously saved JSON file.
@@ -307,6 +328,37 @@ impl OAuthTokenResponse {
         let token: Self = serde_json::from_str(&content)?;
         Ok(token)
     }
+}
+
+/// Summarizes an OAuth error response without echoing raw response bodies or token secrets.
+fn redact_oauth_error_summary(resp_body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(resp_body)
+        && let Some(obj) = val.as_object()
+    {
+        let err_code = obj.get("error").and_then(|v| v.as_str()).map(str::trim);
+        let err_desc = obj.get("error_description").and_then(|v| v.as_str()).map(str::trim);
+        if let Some(code) = err_code
+            && !code.is_empty()
+        {
+            let short_code: String = code.chars().take(64).collect();
+            if let Some(desc) = err_desc
+                && !desc.is_empty()
+            {
+                let short_desc: String = desc.chars().take(120).collect();
+                return format!("oauth_error='{}', description='{}'", short_code, short_desc);
+            }
+            return format!("oauth_error='{}'", short_code);
+        }
+    }
+    format!("raw response body redacted ({} bytes)", resp_body.len())
+}
+
+fn parse_oauth_token_response(
+    resp_body: &str,
+    context: &str,
+) -> Result<OAuthTokenResponse, Box<dyn std::error::Error>> {
+    serde_json::from_str(resp_body)
+        .map_err(|e| format!("{}: {} ({})", context, e, redact_oauth_error_summary(resp_body)).into())
 }
 
 /// Generates an authorization URL for user browser login.
@@ -338,9 +390,7 @@ pub fn exchange_code_for_token(
     ];
 
     let resp_body = https_post_form(provider.token_url(), &params)?;
-    let token: OAuthTokenResponse = serde_json::from_str(&resp_body)
-        .map_err(|e| format!("Failed to parse OAuth token response: {} (Response: {})", e, resp_body))?;
-    Ok(token)
+    parse_oauth_token_response(&resp_body, "Failed to parse OAuth token response")
 }
 
 /// Refreshes an expired access token using a refresh token via HTTPS POST.
@@ -358,9 +408,7 @@ pub fn refresh_access_token(
     ];
 
     let resp_body = https_post_form(provider.token_url(), &params)?;
-    let token: OAuthTokenResponse = serde_json::from_str(&resp_body)
-        .map_err(|e| format!("Failed to parse refreshed OAuth token: {} (Response: {})", e, resp_body))?;
-    Ok(token)
+    parse_oauth_token_response(&resp_body, "Failed to parse refreshed OAuth token")
 }
 
 /// Lightweight, zero-external-dependency HTTPS POST form-urlencoded client using `native-tls`.
@@ -390,13 +438,18 @@ fn https_post_form(url_str: &str, params: &[(&str, &str)]) -> Result<String, Box
         form_body.push_str(&urlencoding_simple(v));
     }
 
-    let addr = format!("{}:443", host);
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:443", host)
+    } else {
+        format!("{}:443", host)
+    };
+    let sni_host = crate::strip_ipv6_brackets(host);
     let tcp_stream = TcpStream::connect(&addr)?;
     tcp_stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
     tcp_stream.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
 
     let connector = TlsConnector::builder().build()?;
-    let mut tls_stream = connector.connect(host, tcp_stream)?;
+    let mut tls_stream = connector.connect(sni_host, tcp_stream)?;
 
     let request = format!(
         "POST {} HTTP/1.1\r\n\
@@ -599,5 +652,53 @@ mod tests {
         };
         assert!(!format!("{bearer:?}").contains("secret-bearer-tok"));
         assert!(format!("{bearer:?}").contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn test_oauth_parse_error_redacts_raw_response_body_and_secrets() {
+        let partial_secret_json = r#"{"access_token":"ya29.super-secret-leak","refresh_token":"1//secret-refresh"}"#;
+        let err = parse_oauth_token_response(partial_secret_json, "Failed to parse OAuth token response")
+            .expect_err("missing token_type must fail");
+        let rendered = err.to_string();
+        assert!(!rendered.contains("ya29.super-secret-leak"));
+        assert!(!rendered.contains("1//secret-refresh"));
+        assert!(rendered.contains("redacted"));
+
+        let oauth_err_json =
+            r#"{"error":"invalid_grant","error_description":"Token expired","access_token":"never-leak-this"}"#;
+        let err2 = parse_oauth_token_response(oauth_err_json, "Failed to parse refreshed OAuth token")
+            .expect_err("error payload must fail");
+        let rendered2 = err2.to_string();
+        assert!(rendered2.contains("invalid_grant"));
+        assert!(!rendered2.contains("never-leak-this"));
+    }
+
+    #[test]
+    fn test_proton_setup_instructions_omit_stale_insecure_flag() {
+        let instructions = OAuthProvider::Proton.setup_instructions();
+        assert!(!instructions.contains("--insecure"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_oauth_save_to_file_uses_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mail2rust_oauth_perm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tokens.json");
+
+        let resp = OAuthTokenResponse {
+            access_token: "secret-access".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: Some(3600),
+            refresh_token: Some("secret-refresh".to_string()),
+            scope: Some("mail".to_string()),
+        };
+        resp.save_to_file(&path).expect("save_to_file");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "token file must have 0600 permissions, got {:o}", mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

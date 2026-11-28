@@ -22,6 +22,16 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use tracing::{debug, info};
 
+/// Maximum cumulative bytes assembled for a single PST data/HTML stream (64 MiB).
+pub const MAX_PST_STREAM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SUBNODES: usize = 65_536;
+
+enum StreamReadResult {
+    Ok(Vec<u8>),
+    Missing,
+    LimitExceeded,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NbtNode {
     pub nid: u32,
@@ -138,7 +148,9 @@ impl<R: Read + Seek> PstReader<R> {
         // 1. Read BBT (Block B-Tree)
         let mut bbt_is_btpage = false;
         if bbt_offset > 0
-            && bbt_offset + PST_PAGE_SIZE as u64 <= file_len
+            && bbt_offset
+                .checked_add(PST_PAGE_SIZE as u64)
+                .is_some_and(|end| end <= file_len)
             && reader.seek(SeekFrom::Start(bbt_offset)).is_ok()
         {
             let mut page = [0u8; PST_PAGE_SIZE];
@@ -185,7 +197,9 @@ impl<R: Read + Seek> PstReader<R> {
         // 2. Read NBT (Node B-Tree)
         let mut nbt_is_btpage = false;
         if nbt_offset > 0
-            && nbt_offset + PST_PAGE_SIZE as u64 <= file_len
+            && nbt_offset
+                .checked_add(PST_PAGE_SIZE as u64)
+                .is_some_and(|end| end <= file_len)
             && reader.seek(SeekFrom::Start(nbt_offset)).is_ok()
         {
             let mut page = [0u8; PST_PAGE_SIZE];
@@ -268,33 +282,67 @@ impl<R: Read + Seek> PstReader<R> {
 
     /// Reads a data stream by BID, transparently expanding MS-PST `XBLOCK` (`0x01/0x01`) and `XXBLOCK` (`0x01/0x02`) trees.
     pub fn read_data_stream(&mut self, bid: u64) -> Option<Vec<u8>> {
-        let mut visited = HashSet::new();
-        self.read_data_stream_inner(bid, &mut visited, 0)
+        self.read_data_stream_with_limit(bid, MAX_PST_STREAM_BYTES)
     }
 
-    fn read_data_stream_inner(&mut self, bid: u64, visited: &mut HashSet<u64>, depth: usize) -> Option<Vec<u8>> {
-        if depth > 8 || bid == 0 || !visited.insert(bid) {
-            return None;
+    pub fn read_data_stream_with_limit(&mut self, bid: u64, max_bytes: usize) -> Option<Vec<u8>> {
+        let mut visited = HashSet::new();
+        let mut remaining_bytes = max_bytes;
+        match self.read_data_stream_inner(bid, &mut visited, &mut remaining_bytes, 0) {
+            StreamReadResult::Ok(data) => Some(data),
+            StreamReadResult::Missing | StreamReadResult::LimitExceeded => None,
         }
-        let block = self.read_block_by_bid(bid)?;
+    }
+
+    fn read_data_stream_inner(
+        &mut self,
+        bid: u64,
+        visited: &mut HashSet<u64>,
+        remaining_bytes: &mut usize,
+        depth: usize,
+    ) -> StreamReadResult {
+        if depth > 8 || bid == 0 || !visited.insert(bid) {
+            return StreamReadResult::Missing;
+        }
+        let Some(block) = self.read_block_by_bid(bid) else {
+            return StreamReadResult::Missing;
+        };
         if (bid & 0x02) != 0 && block.len() >= 8 && block[0] == 0x01 && (block[1] == 0x01 || block[1] == 0x02) {
             let c_ent = u16::from_le_bytes([block[2], block[3]]) as usize;
-            let lcb_total = u32::from_le_bytes(block[4..8].try_into().ok()?) as usize;
+            let Ok(lcb_bytes) = block[4..8].try_into() else {
+                return StreamReadResult::Missing;
+            };
+            let lcb_total = u32::from_le_bytes(lcb_bytes) as usize;
             let max_entries = ((block.len() - 8) / 8).min(c_ent);
-            let mut out = Vec::with_capacity(lcb_total.min(64 * 1024 * 1024));
+            let mut out = Vec::with_capacity(lcb_total.min(*remaining_bytes).min(64 * 1024));
             for i in 0..max_entries {
                 let off = 8 + i * 8;
-                let child_bid = u64::from_le_bytes(block[off..off + 8].try_into().ok()?);
-                if let Some(chunk) = self.read_data_stream_inner(child_bid, visited, depth + 1) {
-                    out.extend_from_slice(&chunk);
+                let Ok(bid_bytes) = block[off..off + 8].try_into() else {
+                    return StreamReadResult::Missing;
+                };
+                let child_bid = u64::from_le_bytes(bid_bytes);
+                match self.read_data_stream_inner(child_bid, visited, remaining_bytes, depth + 1) {
+                    StreamReadResult::Ok(chunk) => {
+                        out.extend_from_slice(&chunk);
+                        if lcb_total > 0 && out.len() >= lcb_total {
+                            out.truncate(lcb_total);
+                            break;
+                        }
+                    }
+                    StreamReadResult::Missing => {}
+                    StreamReadResult::LimitExceeded => return StreamReadResult::LimitExceeded,
                 }
             }
             if lcb_total > 0 && out.len() > lcb_total {
                 out.truncate(lcb_total);
             }
-            return Some(out);
+            return StreamReadResult::Ok(out);
         }
-        Some(block)
+        if block.len() > *remaining_bytes {
+            return StreamReadResult::LimitExceeded;
+        }
+        *remaining_bytes -= block.len();
+        StreamReadResult::Ok(block)
     }
 
     /// Traverses `SLBLOCK` (`0x02/0x00`) and `SIBLOCK` (`0x02/0x01`) subnode trees rooted at `bid_sub`.
@@ -312,7 +360,7 @@ impl<R: Read + Seek> PstReader<R> {
         visited: &mut HashSet<u64>,
         depth: usize,
     ) {
-        if depth > 8 || bid_sub == 0 || !visited.insert(bid_sub) {
+        if depth > 8 || bid_sub == 0 || out.len() >= MAX_SUBNODES || !visited.insert(bid_sub) {
             return;
         }
         let Some(block) = self.read_block_by_bid(bid_sub) else {
@@ -334,6 +382,9 @@ impl<R: Read + Seek> PstReader<R> {
             }
             let max_ent = ((block.len() - data_offset) / entry_size).min(c_ent);
             for i in 0..max_ent {
+                if out.len() >= MAX_SUBNODES {
+                    return;
+                }
                 let base = data_offset + i * entry_size;
                 let (nid, bid_data, sub) = if self.is_ansi {
                     (
@@ -367,6 +418,9 @@ impl<R: Read + Seek> PstReader<R> {
             }
             let max_ent = ((block.len() - data_offset) / entry_size).min(c_ent);
             for i in 0..max_ent {
+                if out.len() >= MAX_SUBNODES {
+                    return;
+                }
                 let base = data_offset + i * entry_size;
                 let child_bid = if self.is_ansi {
                     u32::from_le_bytes(block[base + 4..base + 8].try_into().unwrap_or([0; 4])) as u64
@@ -698,6 +752,9 @@ impl<R: Read + Seek> PstReader<R> {
             .get(&bid)
             .or_else(|| self.bbt_map.get(&(bid & !0x01)))
             .copied()?;
+        if (len as usize) > MAX_PST_STREAM_BYTES || offset.checked_add(len as u64).is_none() {
+            return None;
+        }
         self.reader.seek(SeekFrom::Start(offset)).ok()?;
         let mut buf = vec![0u8; len as usize];
         self.reader.read_exact(&mut buf).ok()?;
@@ -722,6 +779,9 @@ impl<R: Read + Seek> PstReader<R> {
             .get(&bid)
             .or_else(|| self.bbt_map.get(&(bid & !0x01)))
             .copied()?;
+        if (len as usize) > MAX_PST_STREAM_BYTES || offset.checked_add(len as u64).is_none() {
+            return None;
+        }
         self.reader.seek(SeekFrom::Start(offset)).ok()?;
         let mut buf = vec![0u8; len as usize];
         self.reader.read_exact(&mut buf).ok()?;
@@ -731,6 +791,10 @@ impl<R: Read + Seek> PstReader<R> {
     /// Recovers an HTML stream from a subnode data block, following the BID-list
     /// indirection used for large streams in Unicode PSTs.
     fn sniff_html_stream(&mut self, bid: u64) -> Option<String> {
+        self.sniff_html_stream_with_limit(bid, MAX_PST_STREAM_BYTES)
+    }
+
+    fn sniff_html_stream_with_limit(&mut self, bid: u64, max_bytes: usize) -> Option<String> {
         let looks_like_html = |bytes: &[u8]| -> Option<String> {
             let text = String::from_utf8_lossy(bytes).to_string();
             if text.contains("<!DOCTYPE") || text.contains("<html") || text.contains("<HTML") {
@@ -740,17 +804,28 @@ impl<R: Read + Seek> PstReader<R> {
             }
         };
 
-        if let Some(stream) = self.read_block_by_bid(bid)
-            && let Some(text) = looks_like_html(&stream)
-        {
-            return Some(text);
+        if let Some(stream) = self.read_block_by_bid(bid) {
+            if stream.len() > max_bytes {
+                return None;
+            }
+            if let Some(text) = looks_like_html(&stream) {
+                return Some(text);
+            }
         }
 
         let raw = self.read_block_by_bid_raw(bid)?;
         let mut assembled = Vec::new();
+        let mut visited = HashSet::new();
+        visited.insert(bid);
         for offset in (8..raw.len().saturating_sub(7)).step_by(8) {
             let part_bid = u64::from_le_bytes(raw[offset..offset + 8].try_into().ok()?);
+            if part_bid == 0 || !visited.insert(part_bid) {
+                continue;
+            }
             if let Some(part) = self.read_block_by_bid(part_bid) {
+                if assembled.len().checked_add(part.len()).is_none_or(|n| n > max_bytes) {
+                    return None;
+                }
                 assembled.extend_from_slice(&part);
             }
         }
@@ -1444,5 +1519,101 @@ mod tests {
         .expect_err("NBT leaf with out-of-bounds c_ent must fail");
         assert_eq!(err_oob.kind(), io::ErrorKind::InvalidData);
         assert!(err_oob.to_string().contains("exceeds page capacity"));
+    }
+
+    #[test]
+    fn test_open_handles_overflowing_page_offsets_without_panic() {
+        let mut header = vec![0u8; PST_HEADER_SIZE];
+        header[0..4].copy_from_slice(&0x2142444Eu32.to_be_bytes());
+        header[0x0A..0x0C].copy_from_slice(&23u16.to_le_bytes());
+        // Place overflowing u64::MAX - 10 offsets in fallback NBT/BBT header slots (0xBC and 0xCC)
+        let huge_off = u64::MAX - 10;
+        header[0xB4..0xBC].copy_from_slice(&4u64.to_le_bytes());
+        header[0xBC..0xC4].copy_from_slice(&huge_off.to_le_bytes());
+        header[0xC4..0xCC].copy_from_slice(&8u64.to_le_bytes());
+        header[0xCC..0xD4].copy_from_slice(&huge_off.to_le_bytes());
+
+        let reader = PstReader::open(Cursor::new(header)).expect("overflowing offsets must not panic");
+        assert!(reader.nbt_entries().is_empty());
+    }
+
+    #[test]
+    fn test_read_data_stream_enforces_byte_cap_and_cycle_guard() {
+        let mut backing = vec![0u8; 4096];
+        // Leaf block 1 (BID 0x04) at offset 0: 1024 bytes of 'A'
+        backing[0..1024].fill(b'A');
+        // Leaf block 2 (BID 0x08) at offset 1024: 1024 bytes of 'B'
+        backing[1024..2048].fill(b'B');
+        // XBLOCK (BID 0x0A, internal bit 0x02 set) at offset 2048 pointing to BID 0x04, 0x08, and cyclic self 0x0A
+        let mut xblock = Vec::new();
+        xblock.push(0x01); // btype XBLOCK
+        xblock.push(0x01); // cLevel = 1
+        xblock.extend_from_slice(&3u16.to_le_bytes()); // cEnt = 3
+        xblock.extend_from_slice(&2048u32.to_le_bytes()); // lcbTotal
+        xblock.extend_from_slice(&0x04u64.to_le_bytes());
+        xblock.extend_from_slice(&0x08u64.to_le_bytes());
+        xblock.extend_from_slice(&0x0Au64.to_le_bytes()); // self-cycle
+        backing[2048..2048 + xblock.len()].copy_from_slice(&xblock);
+
+        let mut bbt_map = HashMap::new();
+        bbt_map.insert(0x04, (0, 1024));
+        bbt_map.insert(0x08, (1024, 1024));
+        bbt_map.insert(0x0A, (2048, xblock.len() as u32));
+
+        let mut pst = PstReader {
+            reader: Cursor::new(backing),
+            format_name: "Test PST".to_string(),
+            crypt_method: NDB_CRYPT_NONE,
+            is_ansi: false,
+            bbt_map,
+            nbt_nodes: Vec::new(),
+        };
+
+        // Under generous limit, cycle is skipped and 2048 bytes assembled cleanly
+        let ok = pst
+            .read_data_stream_with_limit(0x0A, 4096)
+            .expect("within limit should succeed");
+        assert_eq!(ok.len(), 2048);
+
+        // Under tight limit (1500 < 2048), cap triggers and returns None without exceeding limit
+        assert!(pst.read_data_stream_with_limit(0x0A, 1500).is_none());
+    }
+
+    #[test]
+    fn test_sniff_html_stream_deduplicates_bids_and_enforces_cap() {
+        let mut backing = vec![0u8; 4096];
+        let html_chunk = b"<html><body>Hello</body></html>";
+        backing[0..html_chunk.len()].copy_from_slice(html_chunk);
+        let pad_chunk = vec![b'X'; 512];
+        backing[256..256 + pad_chunk.len()].copy_from_slice(&pad_chunk);
+
+        // Indirect BID list at offset 1024: repeats BID 0x04 three times + BID 0x08
+        let mut bid_list = vec![0u8; 8];
+        for part_bid in [0x04u64, 0x04, 0x04, 0x08, 0x0C] {
+            bid_list.extend_from_slice(&part_bid.to_le_bytes());
+        }
+        backing[1024..1024 + bid_list.len()].copy_from_slice(&bid_list);
+
+        let mut bbt_map = HashMap::new();
+        bbt_map.insert(0x04, (0, html_chunk.len() as u32));
+        bbt_map.insert(0x08, (256, pad_chunk.len() as u32));
+        bbt_map.insert(0x0C, (1024, bid_list.len() as u32));
+
+        let mut pst = PstReader {
+            reader: Cursor::new(backing),
+            format_name: "Test PST".to_string(),
+            crypt_method: NDB_CRYPT_NONE,
+            is_ansi: false,
+            bbt_map,
+            nbt_nodes: Vec::new(),
+        };
+
+        // Duplicate BID 0x04 and self-reference 0x0C are skipped; only one copy of html_chunk + pad_chunk assembled
+        let html = pst.sniff_html_stream_with_limit(0x0C, 1024).expect("html within limit");
+        assert_eq!(html.matches("<html>").count(), 1);
+        assert_eq!(html.len(), html_chunk.len() + pad_chunk.len());
+
+        // Tight limit rejects stream exceeding cap
+        assert!(pst.sniff_html_stream_with_limit(0x0C, 200).is_none());
     }
 }

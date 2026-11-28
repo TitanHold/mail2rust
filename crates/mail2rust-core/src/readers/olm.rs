@@ -24,9 +24,25 @@ impl OlmReader {
         max_entry_bytes: u64,
         max_total_bytes: u64,
     ) -> Result<Vec<EmailMessage>, Box<dyn std::error::Error>> {
+        let mut total_bytes_read: u64 = 0;
+        Self::parse_with_budget(
+            reader,
+            base_folder,
+            max_entry_bytes,
+            max_total_bytes,
+            &mut total_bytes_read,
+        )
+    }
+
+    pub(crate) fn parse_with_budget<R: std::io::Read + std::io::Seek>(
+        reader: R,
+        base_folder: Vec<String>,
+        max_entry_bytes: u64,
+        max_total_bytes: u64,
+        total_bytes_read: &mut u64,
+    ) -> Result<Vec<EmailMessage>, Box<dyn std::error::Error>> {
         let mut zip = zip::ZipArchive::new(reader)?;
         let mut messages = Vec::new();
-        let mut total_bytes_read: u64 = 0;
 
         info!("Traversing .OLM zip archive entries");
 
@@ -36,7 +52,7 @@ impl OlmReader {
 
             // OLM messages reside under com.microsoft.__Messages or end with .xml
             if (name.contains("com.microsoft.__Messages") || name.contains("message_")) && name.ends_with(".xml") {
-                let remaining = max_total_bytes.saturating_sub(total_bytes_read);
+                let remaining = max_total_bytes.saturating_sub(*total_bytes_read);
                 let entry_cap = max_entry_bytes.min(remaining);
                 let mut content = Vec::new();
                 file.by_ref()
@@ -54,8 +70,8 @@ impl OlmReader {
                     .into());
                 }
 
-                total_bytes_read = total_bytes_read.saturating_add(content.len() as u64);
-                if total_bytes_read > max_total_bytes {
+                *total_bytes_read = total_bytes_read.saturating_add(content.len() as u64);
+                if *total_bytes_read > max_total_bytes {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(

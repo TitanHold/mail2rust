@@ -1,7 +1,12 @@
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use chrono::{DateTime, TimeZone, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+
+/// Maximum BTH records collected from a single heap-on-node B-Tree.
+pub const MAX_BTH_RECORDS: usize = 65_536;
+/// Maximum cumulative bytes collected across BTH leaf records (64 MiB).
+pub const MAX_BTH_BYTES: usize = 64 * 1024 * 1024;
 
 // Common MAPI property tags
 pub const PR_ACKNOWLEDGEMENT_MODE: u32 = 0x00010003;
@@ -295,7 +300,20 @@ impl ParsedPropertyContext {
         }
 
         let mut records = Vec::new();
-        collect_bth_records(&heap, hid_root, b_idx_levels, 8, &mut records, 0);
+        let mut visited = HashSet::new();
+        let mut total_bytes = 0usize;
+        collect_bth_records(
+            &heap,
+            hid_root,
+            b_idx_levels,
+            8,
+            &mut records,
+            &mut visited,
+            &mut total_bytes,
+            MAX_BTH_RECORDS,
+            MAX_BTH_BYTES,
+            0,
+        );
 
         let mut properties = HashMap::new();
         for rec in records {
@@ -431,18 +449,24 @@ impl ParsedPropertyContext {
         }
         // Length-prefixed fallback encoding: count * (len: u32, data)
         let mut cursor = 4usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
-            if cursor + 4 > bytes.len() {
+            let Some(len_end) = cursor.checked_add(4) else {
+                break;
+            };
+            if len_end > bytes.len() {
                 break;
             }
-            let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
-            cursor += 4;
-            if cursor + len > bytes.len() {
+            let len = u32::from_le_bytes(bytes[cursor..len_end].try_into().ok()?) as usize;
+            cursor = len_end;
+            let Some(data_end) = cursor.checked_add(len) else {
+                break;
+            };
+            if data_end > bytes.len() {
                 break;
             }
-            out.push(bytes[cursor..cursor + len].to_vec());
-            cursor += len;
+            out.push(bytes[cursor..data_end].to_vec());
+            cursor = data_end;
         }
         Some(out)
     }
@@ -509,15 +533,23 @@ impl<'a> HnPage<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_bth_records<'a>(
     heap: &HnPage<'a>,
     hid: u32,
     level: u8,
     rec_size: usize,
     out: &mut Vec<&'a [u8]>,
+    visited: &mut HashSet<u32>,
+    total_bytes: &mut usize,
+    max_records: usize,
+    max_bytes: usize,
     depth: usize,
 ) {
-    if depth > 8 || hid == 0 {
+    if depth > 8 || hid == 0 || rec_size == 0 || out.len() >= max_records || *total_bytes >= max_bytes {
+        return;
+    }
+    if !visited.insert(hid) {
         return;
     }
     let Some(buf) = heap.get_hid(hid) else {
@@ -525,6 +557,16 @@ fn collect_bth_records<'a>(
     };
     if level == 0 {
         for chunk in buf.chunks_exact(rec_size) {
+            if out.len() >= max_records {
+                return;
+            }
+            let Some(next_bytes) = total_bytes.checked_add(chunk.len()) else {
+                return;
+            };
+            if next_bytes > max_bytes {
+                return;
+            }
+            *total_bytes = next_bytes;
             out.push(chunk);
         }
     } else {
@@ -533,8 +575,22 @@ fn collect_bth_records<'a>(
         let stride = if buf.len().is_multiple_of(6) { 6 } else { idx_entry_size };
         if stride >= 6 {
             for chunk in buf.chunks_exact(stride) {
+                if out.len() >= max_records || *total_bytes >= max_bytes {
+                    return;
+                }
                 let child_hid = u32::from_le_bytes(chunk[stride - 4..stride].try_into().unwrap_or([0; 4]));
-                collect_bth_records(heap, child_hid, level - 1, rec_size, out, depth + 1);
+                collect_bth_records(
+                    heap,
+                    child_hid,
+                    level - 1,
+                    rec_size,
+                    out,
+                    visited,
+                    total_bytes,
+                    max_records,
+                    max_bytes,
+                    depth + 1,
+                );
             }
         }
     }
@@ -633,25 +689,34 @@ impl TableContext {
         let mut cur = 4usize;
         let mut rows = Vec::with_capacity(row_count.min(4096));
         for _ in 0..row_count {
-            if cur + 6 > bytes.len() {
+            let Some(row_hdr_end) = cur.checked_add(6) else {
+                break;
+            };
+            if row_hdr_end > bytes.len() {
                 break;
             }
             let row_id = u32::from_le_bytes(bytes[cur..cur + 4].try_into().ok()?);
-            let prop_count = u16::from_le_bytes(bytes[cur + 4..cur + 6].try_into().ok()?) as usize;
-            cur += 6;
+            let prop_count = u16::from_le_bytes(bytes[cur + 4..row_hdr_end].try_into().ok()?) as usize;
+            cur = row_hdr_end;
             let mut properties = HashMap::new();
             for _ in 0..prop_count {
-                if cur + 8 > bytes.len() {
+                let Some(prop_hdr_end) = cur.checked_add(8) else {
+                    break;
+                };
+                if prop_hdr_end > bytes.len() {
                     break;
                 }
                 let tag = u32::from_le_bytes(bytes[cur..cur + 4].try_into().ok()?);
-                let len = u32::from_le_bytes(bytes[cur + 4..cur + 8].try_into().ok()?) as usize;
-                cur += 8;
-                if cur + len > bytes.len() {
+                let len = u32::from_le_bytes(bytes[cur + 4..prop_hdr_end].try_into().ok()?) as usize;
+                cur = prop_hdr_end;
+                let Some(val_end) = cur.checked_add(len) else {
+                    break;
+                };
+                if val_end > bytes.len() {
                     break;
                 }
-                properties.insert(tag, bytes[cur..cur + len].to_vec());
-                cur += len;
+                properties.insert(tag, bytes[cur..val_end].to_vec());
+                cur = val_end;
             }
             rows.push(TableContextRow { row_id, properties });
         }
@@ -709,7 +774,20 @@ impl TableContext {
             let b_idx_levels = bth_hdr[3];
             let hid_root = u32::from_le_bytes(bth_hdr[4..8].try_into().unwrap_or([0; 4]));
             let mut recs = Vec::new();
-            collect_bth_records(&heap, hid_root, b_idx_levels, 8, &mut recs, 0);
+            let mut visited = HashSet::new();
+            let mut total_bytes = 0usize;
+            collect_bth_records(
+                &heap,
+                hid_root,
+                b_idx_levels,
+                8,
+                &mut recs,
+                &mut visited,
+                &mut total_bytes,
+                MAX_BTH_RECORDS,
+                MAX_BTH_BYTES,
+                0,
+            );
             for r in recs {
                 if r.len() >= 8 {
                     let dw_row_id = u32::from_le_bytes(r[0..4].try_into().unwrap_or([0; 4]));
@@ -965,5 +1043,98 @@ mod tests {
             parsed.get_binary(PR_MAIL2RUST_PRESERVED).unwrap(),
             br#"{"raw_mime":"abc"}"#
         );
+    }
+
+    fn build_hn_page(allocs: &[&[u8]]) -> Vec<u8> {
+        let mut buf = vec![0u8; 12];
+        buf[2] = 0xEC;
+        buf[3] = 0xBC;
+        let mut offsets: Vec<u16> = vec![12];
+        for alloc in allocs {
+            buf.extend_from_slice(alloc);
+            offsets.push(buf.len() as u16);
+        }
+        let ib_hnpm = buf.len() as u16;
+        buf[0..2].copy_from_slice(&ib_hnpm.to_le_bytes());
+        buf.extend_from_slice(&(allocs.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // cFree
+        for off in offsets {
+            buf.extend_from_slice(&off.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn collect_bth_records_blocks_dag_fanout_cycles_and_enforces_caps() {
+        // HID 0x20 (idx 1): leaf with 4 records of 8 bytes each (32 bytes)
+        let leaf = vec![0xABu8; 32];
+        // HID 0x40 (idx 2): level-1 index repeating child HID 0x20 ten times (DAG fanout) + cyclic self 0x40
+        let mut idx_node = Vec::new();
+        for i in 0u16..10 {
+            idx_node.extend_from_slice(&i.to_le_bytes());
+            idx_node.extend_from_slice(&0x20u32.to_le_bytes());
+        }
+        idx_node.extend_from_slice(&99u16.to_le_bytes());
+        idx_node.extend_from_slice(&0x40u32.to_le_bytes()); // self-cycle
+
+        let page_bytes = build_hn_page(&[&leaf, &idx_node]);
+        let heap = HnPage::parse(&page_bytes).expect("valid HnPage");
+
+        // 1. Cycle + DAG fanout deduplication via visited set: leaf (4 records) visited only once!
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        let mut total_bytes = 0usize;
+        collect_bth_records(
+            &heap,
+            0x40,
+            1,
+            8,
+            &mut out,
+            &mut visited,
+            &mut total_bytes,
+            MAX_BTH_RECORDS,
+            MAX_BTH_BYTES,
+            0,
+        );
+        assert_eq!(out.len(), 4);
+        assert_eq!(total_bytes, 32);
+
+        // 2. Record cap stops collection cleanly
+        let mut out_rec = Vec::new();
+        let mut visited_rec = HashSet::new();
+        let mut bytes_rec = 0usize;
+        collect_bth_records(
+            &heap,
+            0x40,
+            1,
+            8,
+            &mut out_rec,
+            &mut visited_rec,
+            &mut bytes_rec,
+            2,
+            MAX_BTH_BYTES,
+            0,
+        );
+        assert_eq!(out_rec.len(), 2);
+        assert_eq!(bytes_rec, 16);
+
+        // 3. Byte cap stops collection cleanly
+        let mut out_bytes = Vec::new();
+        let mut visited_bytes = HashSet::new();
+        let mut bytes_used = 0usize;
+        collect_bth_records(
+            &heap,
+            0x40,
+            1,
+            8,
+            &mut out_bytes,
+            &mut visited_bytes,
+            &mut bytes_used,
+            MAX_BTH_RECORDS,
+            20,
+            0,
+        );
+        assert_eq!(out_bytes.len(), 2);
+        assert_eq!(bytes_used, 16);
     }
 }

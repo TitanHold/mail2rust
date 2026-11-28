@@ -26,8 +26,17 @@ pub use jmap::{JmapClient, JmapError, JmapMailbox, JmapSession};
 
 /// Returns true strictly for loopback hosts (`127.0.0.1`, `localhost`, or `::1`).
 pub(crate) fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let trimmed = strip_ipv6_brackets(host);
     trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
+}
+
+/// Strips surrounding `[` and `]` from bracketed IPv6 literals before passing to TLS SNI.
+pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
 }
 
 /// Returns true if `s` contains ASCII control characters (`\r`, `\n`, `\0`, `< 0x20`, or `0x7F`).
@@ -268,7 +277,8 @@ impl ImapClient {
                 );
             }
             let connector = builder.build()?;
-            let tls_stream = connector.connect(&self.config.host, tcp_stream).map_err(|e| {
+            let sni_host = strip_ipv6_brackets(&self.config.host);
+            let tls_stream = connector.connect(sni_host, tcp_stream).map_err(|e| {
                 ImapClientError::TlsError(format!("TLS handshake with {} failed: {}", self.config.host, e))
             })?;
             ImapStream::Tls(Box::new(tls_stream))
@@ -1549,5 +1559,16 @@ mod tests {
                 "expected ProtocolError, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_strip_ipv6_brackets_for_tls_sni() {
+        assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
+        assert_eq!(strip_ipv6_brackets("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(strip_ipv6_brackets("::1"), "::1");
+        assert_eq!(strip_ipv6_brackets("imap.gmail.com"), "imap.gmail.com");
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(!is_loopback_host("[2001:db8::1]"));
     }
 }

@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Incremental delta sync, high-watermark UID tracking, and resumable migration checkpoint engine"
 
 [dependencies]

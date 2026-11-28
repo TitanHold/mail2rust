@@ -209,6 +209,7 @@ pub fn get_tools_manifest() -> Value {
                     },
                     "max_volume_mb": {
                         "type": "integer",
+                        "minimum": 1,
                         "description": "Maximum size per volume in megabytes (default: 20000 = 20GB)"
                     },
                     "strategy": {
@@ -525,7 +526,7 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 .get("destination_dir")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Missing parameter 'destination_dir'".to_string())?;
-            let max_volume_mb = arguments.get("max_volume_mb").and_then(|v| v.as_u64()).unwrap_or(20000) as usize;
+            let max_volume_bytes = parse_max_volume_bytes(arguments)?;
             let strategy_str = arguments.get("strategy").and_then(|v| v.as_str()).unwrap_or("size");
             let target_ext = arguments
                 .get("target_format")
@@ -544,7 +545,7 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
             let messages = read_mailbox_messages(src_path).map_err(|e| format!("Ingestion failed: {}", e))?;
 
             let config = SplitConfig {
-                max_volume_bytes: max_volume_mb * 1024 * 1024,
+                max_volume_bytes,
                 cluster_threads: true,
                 file_prefix: "part".to_string(),
                 target_ext: target_ext.clone(),
@@ -668,6 +669,22 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 .map_err(|e| format!("{} ({})", e.message, e.code))
         }
     }
+}
+
+fn parse_max_volume_bytes(arguments: &Value) -> Result<usize, String> {
+    let mb_u64 = match arguments.get("max_volume_mb") {
+        None | Some(Value::Null) => 20000u64,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "Invalid parameter 'max_volume_mb': must be a positive integer".to_string())?,
+    };
+    if mb_u64 == 0 {
+        return Err("Invalid parameter 'max_volume_mb': must be greater than 0".to_string());
+    }
+    let mb = usize::try_from(mb_u64)
+        .map_err(|_| "Invalid parameter 'max_volume_mb': value overflows platform size".to_string())?;
+    mb.checked_mul(1024 * 1024)
+        .ok_or_else(|| "Invalid parameter 'max_volume_mb': byte size overflow".to_string())
 }
 
 fn is_legacy_tool(name: &str) -> bool {
@@ -844,6 +861,17 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                         })
                     });
                 }
+                if tool_name == "mail2rust_split"
+                    && let Err(msg) = parse_max_volume_bytes(arguments)
+                {
+                    return id.map(|req_id| {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32602, "message": msg }
+                        })
+                    });
+                }
                 let dry_run = arguments.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
                 let res = if dry_run && is_legacy_mutating_call(tool_name, arguments) {
                     let mut preview_args = arguments.clone();
@@ -914,7 +942,7 @@ pub fn run_stdio_server() -> Result<(), Box<dyn std::error::Error>> {
     run_stdio_server_with_policy(PolicyMode::ReadOnlyOnly)
 }
 
-/// Runs the stdio JSON-RPC server loop with explicit `PolicyMode` (`ReadOnlyOnly` vs `AllowMutating`).
+/// Runs the stdio JSON-RPC server loop with explicit `PolicyMode` (`ReadOnlyOnly`, `DryRunOnly`, or `AllowMutating`).
 pub fn run_stdio_server_with_policy(policy: PolicyMode) -> Result<(), Box<dyn std::error::Error>> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -1452,5 +1480,46 @@ mod tests {
         .unwrap();
         assert_eq!(audit_ok["result"]["isError"], false);
         assert!(blocked_csv.is_file());
+    }
+
+    #[test]
+    fn test_split_rejects_zero_negative_and_overflowing_max_volume_mb_with_32602() {
+        for bad_val in [json!(0), json!(-5), json!(u64::MAX), json!("100")] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_split",
+                    "arguments": {
+                        "source": "dummy.mbox",
+                        "destination_dir": "out",
+                        "max_volume_mb": bad_val,
+                        "dry_run": true
+                    }
+                }
+            });
+            let resp = handle_jsonrpc_request_with_policy(&req, PolicyMode::DryRunOnly).expect("response");
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "expected -32602 for max_volume_mb={bad_val}: {resp}"
+            );
+        }
+
+        // Direct call_tool must also fail cleanly without overflow/panic
+        assert!(
+            call_tool(
+                "mail2rust_split",
+                &json!({ "source": "dummy.mbox", "destination_dir": "out", "max_volume_mb": 0 })
+            )
+            .is_err()
+        );
+        assert!(
+            call_tool(
+                "mail2rust_split",
+                &json!({ "source": "dummy.mbox", "destination_dir": "out", "max_volume_mb": u64::MAX })
+            )
+            .is_err()
+        );
     }
 }

@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Pure Rust PST generator, reader and structural validator with partial MS-PST layout conformance (interoperability in progress)"
 
 [dependencies]

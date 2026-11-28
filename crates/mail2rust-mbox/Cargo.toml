@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "High-throughput mboxrd exporter conforming to RFC 4155 with optional compression"
 
 [dependencies]
