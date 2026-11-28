@@ -4,8 +4,8 @@
 
 ## 1. Memory Safety & `#![forbid(unsafe_code)]`
 
-11 of the 12 crates in `mail2rust` compile with **`#![forbid(unsafe_code)]`**:
-- `mail2rust-core`, `mail2rust-pst`, `mail2rust-eml`, `mail2rust-mbox`, `mail2rust-filter`, `mail2rust-forensics`, `mail2rust-sync`, `mail2rust-imap`, `mail2rust-mcp`, `mail2rust-cli`, and `mail2rust-iced`.
+12 of the 13 crates in `mail2rust` compile with **`#![forbid(unsafe_code)]`**:
+- `mail2rust-core`, `mail2rust-pst`, `mail2rust-eml`, `mail2rust-mbox`, `mail2rust-filter`, `mail2rust-forensics`, `mail2rust-sync`, `mail2rust-imap`, `mail2rust-outlook`, `mail2rust-mcp`, `mail2rust-cli`, and `mail2rust-iced`.
 - `unsafe` is strictly isolated to `mail2rust-win32` for native Win32 Common Control (`winsafe`) windowing and Vista+ COM dialog handles.
 
 ---
@@ -25,4 +25,5 @@
 - **OAuth 2.0 Loopback Isolation**: `mail2rust oauth-login` binds strictly to `127.0.0.1` for RFC 8252 PKCE redirects and exchanges authorization codes over TLS.
 - **Air-Gapped HTML Reports**: `--html-index` outputs enforce `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';`.
 - **MSVC Binary Mitigations**: Windows release builds enable Control Flow Guard (`-C control-flow-guard=on`), `/CETCOMPAT`, and `/STACK:16777216`.
+- **MCP Fail-Closed Policy Gating (`guap-mcp`)**: `mail2rust-mcp` exposes `8` read-only + `7` mutating tools and defaults to `PolicyMode::ReadOnlyOnly` (rejecting all mutating/disk-writing tools with JSON-RPC `-32003`); `--dry-run-only` allows `dry_run: true` previews only, and live mutations require `--allow-mutating` plus `confirm_destructive: true`.
 - **Vulnerability Reporting**: See [`SECURITY.md`](https://github.com/adpaolucci/mail2rust/blob/main/SECURITY.md) or submit a private advisory via GitHub Security Advisories.

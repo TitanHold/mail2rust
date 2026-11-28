@@ -125,7 +125,7 @@ mail2rust/
 ## Quick Start & Compilation
 
 ### Prerequisites
-- [Rust toolchain](https://rustup.rs/) (1.88 or newer).
+- [Rust toolchain](https://rustup.rs/) (1.89 or newer).
 
 ### Build Release Binaries
 ```bash
@@ -501,25 +501,32 @@ mail2rust office addins list --hive NTUSER.DAT --format json
 
 ### 17. Model Context Protocol (MCP) for Autonomous AI Agents (`mail2rust mcp`)
 
-`mail2rust` includes a built-in [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, Windsurf, AutoGPT) to inspect, validate, convert, audit, split, and merge mailbox datasets using standardized JSON-RPC 2.0 tools over `stdio` (**15 total tools**, with `-32003` policy gates on mutating tools).
+`mail2rust` includes a built-in policy-gated [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, Windsurf, AutoGPT) to inspect, validate, convert, audit, split, and merge mailbox datasets using standardized JSON-RPC 2.0 tools over `stdio` (**15 total tools: `8` read-only + `7` mutating**).
 
-#### Available Agent Tools (15 Total)
-**Core Mailbox Tools (`6`)**:
-1. **`mail2rust_sniff`**: Magic-byte sniffing and classification across 15+ formats.
-2. **`mail2rust_validate_pst`**: Validates 64-bit Unicode MS-PST binary integrity, CRC-32 header, and B-Trees without Microsoft Outlook.
-3. **`mail2rust_convert`**: Converts between PST, MBOX, and EML hierarchies with optional SHA-256 deduplication.
-4. **`mail2rust_audit`**: Computes cryptographic fingerprints (SHA-256 / MD5), applies Bates numbering, and outputs forensic CSV manifests.
-5. **`mail2rust_split`**: Splits large archives (>20GB or >50GB) into chunked volume archives preserving folder trees.
-6. **`mail2rust_merge`**: Merges disparate archives into a unified container with cross-archive deduplication.
+#### Policy Modes & `-32003` Safety Gating (`guap-mcp`)
+- **Default (`ReadOnlyOnly`)**: All **8 read-only tools** execute freely. All **7 mutating / disk-writing tools** (plus `mail2rust_audit` when `output_csv` is specified) fail closed with **JSON-RPC error `-32003` (`SAFETY REFUSAL`)**.
+- **`--dry-run-only` (`DryRunOnly`)**: Permits `dry_run: true` previews of mutating tools while denying all live disk/registry writes (`-32003`); takes fail-safer precedence over `--allow-mutating`.
+- **`--allow-mutating` (`AllowMutating`)**: Permits mutating tools/flags only when `confirm_destructive: true` is passed explicitly (otherwise returns `-32003`).
 
-**Outlook & Office Tools (`9`: `6` Read-Only + `3` Mutating `-32003` Gated)**:
-- **Read-Only**: `mail2rust_nk2_inspect`, `mail2rust_outlook_attach`, `mail2rust_outlook_attach_extract`, `mail2rust_outlook_stats`, `mail2rust_outlook_contacts`, `mail2rust_office_addins`
-- **Mutating (`AllowMutating` + `confirm_destructive: true` required)**: `mail2rust_nk2_edit`, `mail2rust_outlook_attach_strip`, `mail2rust_office_addins_toggle`
+#### Available Agent Tools (15 Total: 8 Read-Only + 7 Mutating)
+**Read-Only Tools (`8`)**:
+- **Core (`3`)**: `mail2rust_sniff` (format/magic classification), `mail2rust_validate_pst` (MS-PST header, CRC-32 & B-Tree integrity), `mail2rust_audit` (SHA-256 Merkle root & Bates auditing; optional `output_csv` disk write is policy-gated)
+- **Outlook & Office (`5`)**: `mail2rust_nk2_inspect`, `mail2rust_outlook_attach`, `mail2rust_outlook_stats`, `mail2rust_outlook_contacts`, `mail2rust_office_addins`
+
+**Mutating / Disk-Writing Tools (`7`, `-32003` under `ReadOnlyOnly`; require `--allow-mutating` + `confirm_destructive: true`)**:
+- **Core (`3`)**: `mail2rust_convert`, `mail2rust_split`, `mail2rust_merge`
+- **Outlook & Office (`4`)**: `mail2rust_nk2_edit`, `mail2rust_outlook_attach_extract`, `mail2rust_outlook_attach_strip`, `mail2rust_office_addins_toggle`
 
 #### Launching the MCP Server
 ```bash
-# Run stdio MCP server (logs automatically stream to stderr, keeping stdout clean)
+# Run stdio MCP server (default: ReadOnlyOnly; -32003 on mutating tools; logs stream to stderr)
 mail2rust mcp
+
+# Preview-only mode (allows dry_run=true previews; blocks live writes with -32003)
+mail2rust mcp --dry-run-only
+
+# Enable mutating tools (requires confirm_destructive=true per mutating call)
+mail2rust mcp --allow-mutating
 
 # Inspect tool JSON schemas
 mail2rust mcp --tools
@@ -574,7 +581,7 @@ Or use the standalone `mail2rust-mcp` binary package configured in [`smithery.ya
 
 ## Security Hardening & Supply Chain
 
-- **`#![forbid(unsafe_code)]` Core & Tooling**: Compiled with `#![forbid(unsafe_code)]` across `core`, `pst`, `eml`, `mbox`, `filter`, `forensics`, `sync`, `imap`, `mcp`, `cli`, and `iced` (`unsafe` isolated strictly to native Win32 windowing calls in `mail2rust-win32`).
+- **`#![forbid(unsafe_code)]` Core & Tooling**: Compiled with `#![forbid(unsafe_code)]` across 12 of 13 workspace crates (`core`, `pst`, `eml`, `mbox`, `filter`, `forensics`, `sync`, `imap`, `outlook`, `mcp`, `cli`, and `iced`; `unsafe` isolated strictly to native Win32 windowing calls in `mail2rust-win32`).
 - **Air-Gapped HTML Index CSP**: Generated interactive HTML deliverable indexes enforce `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';` with zero external requests.
 - **MSVC Binary Mitigations & SBOM**: Windows `x86_64` MSVC release builds combine `/STACK:16777216`, Control Flow Guard (`-C control-flow-guard=on`), and CET Shadow Stack (`/CETCOMPAT`), and all release archives ship `SBOM-crates.txt` (`cargo tree --workspace --locked`).
 

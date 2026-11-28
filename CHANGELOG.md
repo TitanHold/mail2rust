@@ -3,9 +3,12 @@
 All notable changes to `mail2rust` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY.M.D+<h4 >`).
 
 ## [Unreleased]
+
+### Added & Changed
+- **Automated Security Scanning, Policy G10 Releases & MCP Policy Hardening**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments, and enforced default `ReadOnlyOnly` (`-32003`) / `--dry-run-only` / `--allow-mutating` + `confirm_destructive` policy gates across all 15 MCP tools (`8` read-only + `7` mutating).
 
 ### Fixed
 - **MS-PST Header, Weak CRC-32, `0x7C` Tables & ANSI/Unicode Reader (`mail2rust-pst`)**:
@@ -19,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Dual-GUI Architecture (`mail2rust-win32` + `mail2rust-iced`)**: Replaced `eframe`/`egui` (`mail2rust-gui`) with two specialized pure-Rust frontends: **`mail2rust-win32`** (`winsafe 0.0.29`, zero-GPU native Win32 Common Controls v6, PerMonitorV2 DPI manifest, embedded `app.ico`, COM file/folder dialogs) as the Windows default, and **`mail2rust-iced`** (`iced 0.14` with `wgpu` + `tiny-skia` software rendering fallback and RGBA window icon) for Linux, macOS, and Windows (`mail2rust gui --iced`).
-- **Apache-2.0 Licensing & Governance**: Standardized repository license to `Apache-2.0` (`LICENSE`, `NOTICE`, `Cargo.toml`, `smithery.yaml`, `README.md`), upgraded workspace to Rust `edition = "2024"` and MSRV `1.88`, added `deny.toml` + `cargo-deny` CI job, `.github/dependabot.yml`, issue/PR templates, updated GitHub Actions workflows, and added ready-to-submit WinGet & Homebrew manifests in `packaging/`.
+- **Apache-2.0 Licensing & Governance**: Standardized repository license to `Apache-2.0` (`LICENSE`, `NOTICE`, `Cargo.toml`, `smithery.yaml`, `README.md`), upgraded workspace to Rust `edition = "2024"` and MSRV `1.89`, added `deny.toml` + `cargo-deny` CI job, `.github/dependabot.yml`, issue/PR templates, updated GitHub Actions workflows, and added ready-to-submit WinGet & Homebrew manifests in `packaging/`.
 
 ### Added
 - **Dual-GUI CLI Launcher & Native Pickers (`mail2rust-cli`)**:
