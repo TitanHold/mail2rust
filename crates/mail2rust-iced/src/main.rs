@@ -7,14 +7,18 @@ mod state;
 mod views;
 
 use app::Mail2RustApp;
+use guap_gui_iced::run_iced_cockpit;
+use guap_table::{GuapShellMode, TableProvidersWorkbenchHost, UiPolicyPosture};
 use mail2rust_core::init_logging;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchArgs {
     pub path: Option<PathBuf>,
     pub sample: bool,
     pub pick: bool,
+    pub cockpit: bool,
 }
 
 pub fn parse_launch_args_from<I>(args: I) -> LaunchArgs
@@ -27,6 +31,7 @@ where
         match arg.as_str() {
             "--sample" => out.sample = true,
             "--pick" => out.pick = true,
+            "--cockpit" => out.cockpit = true,
             "--path" => {
                 if let Some(p) = iter.next() {
                     out.path = Some(PathBuf::from(p));
@@ -34,7 +39,7 @@ where
             }
             "--help" | "-h" => {
                 println!(
-                    "mail2rust-iced [PATH] [--path DIR_OR_FILE] [--sample] [--pick]\n\
+                    "mail2rust-iced [PATH] [--path DIR_OR_FILE] [--sample] [--pick] [--cockpit]\n\
                      Launch the cross-platform Iced 0.14 desktop studio for mail2rust (Linux, macOS, Windows)."
                 );
                 std::process::exit(0);
@@ -54,9 +59,26 @@ where
 
 const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_32x32.rgba");
 
+fn build_cockpit_host() -> TableProvidersWorkbenchHost {
+    TableProvidersWorkbenchHost::new(
+        "mail2rust",
+        "mail2rust — Pure-Rust Email & MS-PST Studio",
+        UiPolicyPosture::DryRunOnly,
+        vec![Arc::new(mail2rust_outlook::ContactsTableProvider::from_records(&[]))],
+    )
+}
+
 fn main() -> iced::Result {
     let _ = init_logging("warn", None);
     let launch = parse_launch_args_from(std::env::args().skip(1));
+    if launch.cockpit {
+        let host = build_cockpit_host();
+        return run_iced_cockpit(
+            host,
+            GuapShellMode::StandaloneSuite,
+            "mail2rust — Pure-Rust Email & MS-PST Studio",
+        );
+    }
     let icon = iced::window::icon::from_rgba(APP_ICON_RGBA.to_vec(), 32, 32).ok();
 
     iced::application(
@@ -79,11 +101,26 @@ fn main() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use guap_gui_iced::IcedCockpitApp;
 
     #[test]
     fn parses_launch_args_with_path_and_sample() {
-        let parsed = parse_launch_args_from(["/tmp/mailbox.mbox", "--sample"].into_iter().map(str::to_string));
+        let parsed = parse_launch_args_from(
+            ["/tmp/mailbox.mbox", "--sample", "--cockpit"]
+                .into_iter()
+                .map(str::to_string),
+        );
         assert!(parsed.sample);
+        assert!(parsed.cockpit);
         assert_eq!(parsed.path, Some(PathBuf::from("/tmp/mailbox.mbox")));
+    }
+
+    #[test]
+    fn standalone_cockpit_initializes_with_contacts_provider_and_dry_run_posture() {
+        let app = IcedCockpitApp::new(build_cockpit_host(), GuapShellMode::StandaloneSuite);
+        assert!(!app.state().ai_drawer_open);
+        assert_eq!(app.state().selected_suite, "mail2rust");
+        assert_eq!(app.state().selected_tool, "mail2rust_outlook_contacts");
+        assert_eq!(app.state().effective_policy(), UiPolicyPosture::DryRunOnly);
     }
 }
