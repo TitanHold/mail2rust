@@ -1,7 +1,7 @@
 use crate::error::{OutlookError, OutlookResult};
 use crate::time::{datetime_to_filetime, decode_cp1252, decode_utf16le, encode_utf16le_nul, filetime_to_datetime};
 use chrono::{DateTime, Utc};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
@@ -877,7 +877,13 @@ impl ActionCommand for Nk2EditCommand {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        const MAX_INLINE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+
         let path_str = args
             .get("path")
             .and_then(Value::as_str)
@@ -889,8 +895,67 @@ impl ActionCommand for Nk2EditCommand {
             .map(PathBuf::from)
             .unwrap_or_else(|| src_path.clone());
 
+        let in_place = dest_path == src_path;
+        let dest_existed = dest_path.exists();
+        let parent_existed = dest_path
+            .parent()
+            .is_none_or(|p| p.as_os_str().is_empty() || p.exists());
+
         let mut archive = Nk2Archive::from_file(&src_path).map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
         let before_count = archive.entries.len();
+
+        let (before_state, restore_hint, restorable) = if in_place {
+            let mut bak_os = dest_path.as_os_str().to_os_string();
+            bak_os.push(".bak");
+            let bak_path = PathBuf::from(bak_os);
+            (
+                json!({
+                    "destination": dest_path.display().to_string(),
+                    "in_place": true,
+                    "dest_existed": true,
+                    "parent_existed": true,
+                    "backup_path": bak_path.display().to_string(),
+                }),
+                format!("Restore '{}' from '{}'", dest_path.display(), bak_path.display()),
+                true,
+            )
+        } else if dest_existed {
+            let previous_hex = fs::metadata(&dest_path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
+                .and_then(|_| fs::read(&dest_path).ok())
+                .map(|bytes| crate::encode_hex(&bytes));
+            let ok = previous_hex.is_some();
+            (
+                json!({
+                    "destination": dest_path.display().to_string(),
+                    "in_place": false,
+                    "dest_existed": true,
+                    "parent_existed": parent_existed,
+                    "previous_hex": previous_hex,
+                }),
+                if ok {
+                    format!("Restore original bytes of '{}'", dest_path.display())
+                } else {
+                    format!(
+                        "Pre-existing destination '{}' exceeds inline backup limit; restore manually",
+                        dest_path.display()
+                    )
+                },
+                ok,
+            )
+        } else {
+            (
+                json!({
+                    "destination": dest_path.display().to_string(),
+                    "in_place": false,
+                    "dest_existed": false,
+                    "parent_existed": parent_existed,
+                }),
+                format!("Remove newly written NK2 file '{}'", dest_path.display()),
+                true,
+            )
+        };
 
         let mut added = 0usize;
         if let Some(email) = args.get("add_email").and_then(Value::as_str) {
@@ -930,11 +995,19 @@ impl ActionCommand for Nk2EditCommand {
         };
 
         if !dry_run {
-            let create_bak = dest_path == src_path;
+            let create_bak = in_place;
             archive
                 .save_atomic(&dest_path, create_bak)
                 .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
         }
+
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            dest_path.display().to_string(),
+            before_state,
+            restore_hint,
+            restorable,
+        );
 
         Ok(json!({
             "status": if dry_run { "dry_run" } else { "saved" },
@@ -946,6 +1019,102 @@ impl ActionCommand for Nk2EditCommand {
             "removed": removed,
             "weights_updated": weights_updated,
             "deduped": deduped,
+            "rollback_snapshot": snapshot,
+        }))
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is not restorable",
+                snapshot.snapshot_id
+            )));
+        }
+        let dest_str = snapshot
+            .before_state
+            .get("destination")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&snapshot.target);
+        if dest_str.trim().is_empty() {
+            return Err(McpToolError::InvalidParams(
+                "missing 'destination' in NK2 rollback snapshot".to_string(),
+            ));
+        }
+        let dest_path = Path::new(dest_str);
+        let in_place = snapshot
+            .before_state
+            .get("in_place")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dest_existed = snapshot
+            .before_state
+            .get("dest_existed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let parent_existed = snapshot
+            .before_state
+            .get("parent_existed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        if in_place {
+            let bak_str = snapshot
+                .before_state
+                .get("backup_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    McpToolError::InvalidParams("missing 'backup_path' in NK2 rollback snapshot".to_string())
+                })?;
+            let bak_path = Path::new(bak_str);
+            if !dry_run {
+                if !bak_path.is_file() {
+                    return Err(McpToolError::ExecutionFailed(format!(
+                        "NK2 backup file not found: {}",
+                        bak_path.display()
+                    )));
+                }
+                fs::copy(bak_path, dest_path)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring NK2 backup: {e}")))?;
+                fs::remove_file(bak_path)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing NK2 backup: {e}")))?;
+            }
+        } else if dest_existed {
+            let prev_hex = snapshot
+                .before_state
+                .get("previous_hex")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    McpToolError::InvalidParams("missing 'previous_hex' in NK2 rollback snapshot".to_string())
+                })?;
+            let prev_bytes = crate::decode_hex(prev_hex)?;
+            if !dry_run {
+                fs::write(dest_path, &prev_bytes)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring NK2 destination: {e}")))?;
+            }
+        } else if !dry_run {
+            if dest_path.exists() {
+                fs::remove_file(dest_path)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing NK2 output: {e}")))?;
+            }
+            if !parent_existed
+                && let Some(parent) = dest_path.parent()
+                && !parent.as_os_str().is_empty()
+                && parent.is_dir()
+                && fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none())
+            {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+
+        Ok(json!({
+            "status": if dry_run { "dry_run" } else { "rolled_back" },
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "destination": dest_str,
+            "in_place": in_place,
+            "dry_run": dry_run,
         }))
     }
 }

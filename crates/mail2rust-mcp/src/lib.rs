@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use guap_mcp::McpServerRegistry;
 pub use guap_mcp::PolicyMode;
+use guap_mcp::{JsonRpcError, McpServerRegistry, McpToolError, RollbackSnapshot, validate_against_schema};
 use mail2rust_core::{
     DedupEngine, DedupStrategy, EmailMessage, FormatSniffer, MailboxFormat, MailboxMerger, MergeFolderStrategy,
     MergeOptions, MergeSourceConfig, ingest_path,
@@ -76,9 +76,9 @@ pub fn build_outlook_registry(policy: PolicyMode) -> McpServerRegistry {
     reg
 }
 
-/// Returns list of available tools with their JSON schema (6 legacy + 9 Outlook/Office = 15 tools)
-pub fn get_tools_manifest() -> Value {
-    let mut tools = vec![
+/// Returns the 6 legacy tool definitions with their JSON schemas.
+fn get_legacy_tools_manifest() -> Vec<Value> {
+    vec![
         json!({
             "name": "mail2rust_sniff",
             "description": "Inspect magic bytes and identify mailbox format (PST, OST, MBOX, EML, EMLX, MSG, OLM, Maildir).",
@@ -266,7 +266,12 @@ pub fn get_tools_manifest() -> Value {
                 "required": ["sources", "destination"]
             }
         }),
-    ];
+    ]
+}
+
+/// Returns list of available tools with their JSON schema (6 legacy + 9 Outlook/Office = 15 tools)
+pub fn get_tools_manifest() -> Value {
+    let mut tools = get_legacy_tools_manifest();
 
     let outlook_reg = build_outlook_registry(PolicyMode::ReadOnlyOnly);
     if let Value::Array(extra) = outlook_reg.list_tools() {
@@ -363,6 +368,35 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 return Err(format!("Source path does not exist: {}", src_str));
             }
 
+            const MAX_INLINE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+            let dest_existed = dest_path.exists();
+            let dest_parent_existed = dest_path
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty() || p.exists());
+            let previous_dest_hex = if dest_existed {
+                std::fs::metadata(dest_path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
+                    .and_then(|_| std::fs::read(dest_path).ok())
+                    .map(|bytes| encode_hex(&bytes))
+            } else {
+                None
+            };
+            let checkpoint_existed = checkpoint_file.map(|p| Path::new(p).exists()).unwrap_or(false);
+            let checkpoint_parent_existed = checkpoint_file.map(|p| {
+                Path::new(p)
+                    .parent()
+                    .is_none_or(|par| par.as_os_str().is_empty() || par.exists())
+            });
+            let previous_checkpoint_hex = checkpoint_file.and_then(|chk| {
+                let p = Path::new(chk);
+                std::fs::metadata(p)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
+                    .and_then(|_| std::fs::read(p).ok())
+                    .map(|bytes| encode_hex(&bytes))
+            });
+
             let start_time = std::time::Instant::now();
             let mut messages = read_mailbox_messages(src_path).map_err(|e| format!("Ingestion failed: {}", e))?;
             let total_ingested = messages.len();
@@ -434,6 +468,35 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
             }
 
             let elapsed_ms = start_time.elapsed().as_millis();
+            let restorable = (!dest_existed || previous_dest_hex.is_some())
+                && (!checkpoint_existed || previous_checkpoint_hex.is_some());
+            let restore_hint = if !restorable {
+                format!(
+                    "Pre-existing destination '{}' cannot be auto-restored; restore manually",
+                    dest_str
+                )
+            } else if dest_existed {
+                format!("Restore pre-existing destination '{}'", dest_str)
+            } else {
+                format!("Remove converted output '{}'", dest_str)
+            };
+            let rollback_snapshot = RollbackSnapshot::new(
+                "mail2rust_convert",
+                dest_str,
+                json!({
+                    "destination": dest_str,
+                    "dest_existed": dest_existed,
+                    "dest_parent_existed": dest_parent_existed,
+                    "previous_dest_hex": previous_dest_hex,
+                    "target_format": target,
+                    "checkpoint_file": checkpoint_file,
+                    "checkpoint_existed": checkpoint_existed,
+                    "checkpoint_parent_existed": checkpoint_parent_existed,
+                    "previous_checkpoint_hex": previous_checkpoint_hex,
+                }),
+                restore_hint,
+                restorable,
+            );
 
             Ok(json!({
                 "status": "success",
@@ -445,7 +508,8 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 "messages_written": messages.len(),
                 "duplicates_skipped": duplicates_skipped,
                 "checkpoint_file": checkpoint_file,
-                "elapsed_ms": elapsed_ms
+                "elapsed_ms": elapsed_ms,
+                "rollback_snapshot": rollback_snapshot
             }))
         }
 
@@ -494,16 +558,52 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 bates_range.clone(),
             );
 
-            if let Some(csv_path) = output_csv {
+            let rollback_snapshot = if let Some(csv_path) = output_csv {
+                const MAX_INLINE_CSV_BYTES: u64 = 4 * 1024 * 1024;
                 let p = Path::new(csv_path);
+                let csv_existed = p.exists();
+                let parent_existed = p.parent().is_none_or(|par| par.as_os_str().is_empty() || par.exists());
+                let previous_csv = if csv_existed {
+                    std::fs::metadata(p)
+                        .ok()
+                        .filter(|m| m.is_file() && m.len() <= MAX_INLINE_CSV_BYTES)
+                        .and_then(|_| std::fs::read_to_string(p).ok())
+                } else {
+                    None
+                };
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent).ok();
                 }
                 ForensicEngine::export_manifest_csv(&messages, p)
                     .map_err(|e| format!("Failed to export CSV: {}", e))?;
-            }
+                let restorable = !csv_existed || previous_csv.is_some();
+                let restore_hint = if !restorable {
+                    format!(
+                        "Pre-existing CSV '{}' exceeds inline backup limit; restore manually",
+                        csv_path
+                    )
+                } else if csv_existed {
+                    format!("Restore previous CSV contents at '{}'", csv_path)
+                } else {
+                    format!("Remove exported audit CSV '{}'", csv_path)
+                };
+                Some(RollbackSnapshot::new(
+                    "mail2rust_audit",
+                    csv_path,
+                    json!({
+                        "output_csv": csv_path,
+                        "csv_existed": csv_existed,
+                        "parent_existed": parent_existed,
+                        "previous_csv": previous_csv,
+                    }),
+                    restore_hint,
+                    restorable,
+                ))
+            } else {
+                None
+            };
 
-            Ok(json!({
+            let mut out = json!({
                 "status": "success",
                 "case_number": manifest.case_number,
                 "examiner": manifest.examiner,
@@ -514,7 +614,11 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 "bates_start": manifest.bates_range.start,
                 "bates_end": manifest.bates_range.end,
                 "output_csv": output_csv
-            }))
+            });
+            if let (Some(snap), Some(obj)) = (rollback_snapshot, out.as_object_mut()) {
+                obj.insert("rollback_snapshot".to_string(), json!(snap));
+            }
+            Ok(out)
         }
 
         "mail2rust_split" => {
@@ -540,6 +644,17 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
             if !src_path.exists() {
                 return Err(format!("Source does not exist: {}", src_str));
             }
+            let dir_existed = dest_dir.exists();
+            let preexisting_entries: std::collections::BTreeSet<String> = if dest_dir.is_dir() {
+                std::fs::read_dir(dest_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok().and_then(|de| de.file_name().into_string().ok()))
+                    .collect()
+            } else {
+                std::collections::BTreeSet::new()
+            };
             std::fs::create_dir_all(dest_dir).map_err(|e| format!("Cannot create dir: {}", e))?;
 
             let messages = read_mailbox_messages(src_path).map_err(|e| format!("Ingestion failed: {}", e))?;
@@ -559,9 +674,14 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
 
             let volumes = VolumeSplitter::split_with_mode(&messages, &config, &mode);
             let mut created = Vec::new();
+            let mut created_paths = Vec::new();
+            let mut overwrote_existing = false;
 
             for vol in &volumes {
                 let vol_path = dest_dir.join(&vol.file_name);
+                if preexisting_entries.contains(&vol.file_name) || vol_path.exists() {
+                    overwrote_existing = true;
+                }
                 if target_ext == "pst" {
                     export_pst_file(&vol.messages, &vol_path).map_err(|e| format!("Failed writing volume: {}", e))?;
                 } else if target_ext == "mbox" {
@@ -570,6 +690,7 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 } else {
                     export_eml_tree(&vol.messages, &vol_path).map_err(|e| format!("Failed writing volume: {}", e))?;
                 }
+                created_paths.push(vol_path.display().to_string());
                 created.push(json!({
                     "volume_index": vol.volume_index,
                     "file_name": vol.file_name,
@@ -579,13 +700,35 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 }));
             }
 
+            let restorable = !overwrote_existing;
+            let restore_hint = if restorable {
+                format!("Remove {} split volume(s) from '{}'", created_paths.len(), dest_dir_str)
+            } else {
+                format!(
+                    "One or more split volumes overwrote pre-existing entries in '{dest_dir_str}'; restore manually"
+                )
+            };
+            let rollback_snapshot = RollbackSnapshot::new(
+                "mail2rust_split",
+                dest_dir_str,
+                json!({
+                    "destination_dir": dest_dir_str,
+                    "dir_existed": dir_existed,
+                    "overwrote_existing": overwrote_existing,
+                    "created_paths": created_paths,
+                }),
+                restore_hint,
+                restorable,
+            );
+
             Ok(json!({
                 "status": "success",
                 "source": src_str,
                 "destination_dir": dest_dir_str,
                 "strategy": strategy_str,
                 "volumes_count": volumes.len(),
-                "volumes": created
+                "volumes": created,
+                "rollback_snapshot": rollback_snapshot
             }))
         }
 
@@ -626,7 +769,21 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 dry_run: false,
             };
 
+            const MAX_INLINE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
             let dest_path = Path::new(dest_str);
+            let dest_existed = dest_path.exists();
+            let parent_existed = dest_path
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty() || p.exists());
+            let previous_dest_hex = if dest_existed {
+                std::fs::metadata(dest_path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
+                    .and_then(|_| std::fs::read(dest_path).ok())
+                    .map(|bytes| encode_hex(&bytes))
+            } else {
+                None
+            };
             if let Some(parent) = dest_path.parent() {
                 std::fs::create_dir_all(parent).ok();
             }
@@ -652,6 +809,30 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                     .map_err(|e| format!("Failed writing merged EML: {}", e))?;
             }
 
+            let restorable = !dest_existed || previous_dest_hex.is_some();
+            let restore_hint = if !restorable {
+                format!(
+                    "Pre-existing destination '{}' cannot be auto-restored; restore manually",
+                    dest_str
+                )
+            } else if dest_existed {
+                format!("Restore pre-existing destination '{}'", dest_str)
+            } else {
+                format!("Remove merged archive '{}'", dest_str)
+            };
+            let rollback_snapshot = RollbackSnapshot::new(
+                "mail2rust_merge",
+                dest_str,
+                json!({
+                    "destination": dest_str,
+                    "dest_existed": dest_existed,
+                    "parent_existed": parent_existed,
+                    "previous_dest_hex": previous_dest_hex,
+                }),
+                restore_hint,
+                restorable,
+            );
+
             Ok(json!({
                 "status": "success",
                 "sources_merged": source_configs.len(),
@@ -659,7 +840,8 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 "total_input_messages": report.total_input_messages,
                 "total_unique_messages": report.total_unique_messages,
                 "total_duplicates_removed": report.total_duplicates_removed,
-                "total_bytes": report.total_bytes
+                "total_bytes": report.total_bytes,
+                "rollback_snapshot": rollback_snapshot
             }))
         }
 
@@ -708,6 +890,522 @@ fn is_legacy_mutating_call(tool_name: &str, arguments: &Value) -> bool {
             .map(str::trim)
             .is_some_and(|s| !s.is_empty()),
         _ => false,
+    }
+}
+
+fn ensure_legacy_schema_properties(schema: &mut Value, is_mutating_schema: bool) {
+    if !schema.is_object() {
+        *schema = json!({ "type": "object", "properties": {} });
+    }
+    let obj = schema.as_object_mut().expect("object checked above");
+    obj.entry("type").or_insert_with(|| json!("object"));
+    let props = obj.entry("properties").or_insert_with(|| json!({}));
+    if !props.is_object() {
+        *props = json!({});
+    }
+    let props_map = props.as_object_mut().expect("object checked above");
+    props_map.entry("dry_run").or_insert_with(|| {
+        json!({
+            "type": "boolean",
+            "description": "Preview action without applying changes",
+            "default": false
+        })
+    });
+    if is_mutating_schema {
+        props_map.entry("confirm_destructive").or_insert_with(|| {
+            json!({
+                "type": "boolean",
+                "description": "Must be true to permit mutating or destructive execution",
+                "default": false
+            })
+        });
+    }
+}
+
+fn legacy_tool_schema(tool_name: &str) -> Option<Value> {
+    let mut schema = get_legacy_tools_manifest()
+        .into_iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(tool_name))
+        .and_then(|t| t.get("inputSchema").cloned())?;
+    let is_mutating_schema = matches!(
+        tool_name,
+        "mail2rust_convert" | "mail2rust_audit" | "mail2rust_split" | "mail2rust_merge"
+    );
+    ensure_legacy_schema_properties(&mut schema, is_mutating_schema);
+    Some(schema)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, McpToolError> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(McpToolError::InvalidParams(
+            "invalid hex payload length in rollback snapshot".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = match bytes[i] {
+            b'0'..=b'9' => bytes[i] - b'0',
+            b'a'..=b'f' => bytes[i] - b'a' + 10,
+            b'A'..=b'F' => bytes[i] - b'A' + 10,
+            _ => {
+                return Err(McpToolError::InvalidParams(
+                    "invalid hex character in rollback snapshot".to_string(),
+                ));
+            }
+        };
+        let lo = match bytes[i + 1] {
+            b'0'..=b'9' => bytes[i + 1] - b'0',
+            b'a'..=b'f' => bytes[i + 1] - b'a' + 10,
+            b'A'..=b'F' => bytes[i + 1] - b'A' + 10,
+            _ => {
+                return Err(McpToolError::InvalidParams(
+                    "invalid hex character in rollback snapshot".to_string(),
+                ));
+            }
+        };
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn build_legacy_dry_run_snapshot(tool_name: &str, arguments: &Value) -> RollbackSnapshot {
+    match tool_name {
+        "mail2rust_convert" => {
+            let dest_str = arguments.get("destination").and_then(Value::as_str).unwrap_or("");
+            let dest_path = Path::new(dest_str);
+            let dest_existed = !dest_str.is_empty() && dest_path.exists();
+            let dest_parent_existed = dest_path
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty() || p.exists());
+            let checkpoint_file = arguments.get("checkpoint_file").and_then(Value::as_str);
+            let checkpoint_existed = checkpoint_file.is_some_and(|p| Path::new(p).exists());
+            let checkpoint_parent_existed = checkpoint_file.map(|p| {
+                Path::new(p)
+                    .parent()
+                    .is_none_or(|par| par.as_os_str().is_empty() || par.exists())
+            });
+            RollbackSnapshot::new(
+                tool_name,
+                dest_str,
+                json!({
+                    "destination": dest_str,
+                    "dest_existed": dest_existed,
+                    "dest_parent_existed": dest_parent_existed,
+                    "target_format": arguments.get("target_format").and_then(Value::as_str),
+                    "checkpoint_file": checkpoint_file,
+                    "checkpoint_existed": checkpoint_existed,
+                    "checkpoint_parent_existed": checkpoint_parent_existed,
+                }),
+                format!("Remove converted output '{dest_str}'"),
+                !dest_existed && !checkpoint_existed,
+            )
+        }
+        "mail2rust_audit" => {
+            let csv_str = arguments
+                .get("output_csv")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let csv_path = Path::new(csv_str);
+            let csv_existed = !csv_str.is_empty() && csv_path.exists();
+            let parent_existed = csv_path.parent().is_none_or(|p| p.as_os_str().is_empty() || p.exists());
+            let previous_csv = if csv_existed {
+                std::fs::read_to_string(csv_path).ok()
+            } else {
+                None
+            };
+            let restorable = !csv_existed || previous_csv.is_some();
+            RollbackSnapshot::new(
+                tool_name,
+                csv_str,
+                json!({
+                    "output_csv": csv_str,
+                    "csv_existed": csv_existed,
+                    "parent_existed": parent_existed,
+                    "previous_csv": previous_csv,
+                }),
+                format!("Restore or remove audit CSV '{csv_str}'"),
+                restorable,
+            )
+        }
+        "mail2rust_split" => {
+            let dest_dir_str = arguments.get("destination_dir").and_then(Value::as_str).unwrap_or("");
+            let dir_existed = !dest_dir_str.is_empty() && Path::new(dest_dir_str).exists();
+            RollbackSnapshot::new(
+                tool_name,
+                dest_dir_str,
+                json!({
+                    "destination_dir": dest_dir_str,
+                    "dir_existed": dir_existed,
+                    "overwrote_existing": false,
+                    "created_paths": [],
+                }),
+                format!("Remove split volumes created in '{dest_dir_str}'"),
+                true,
+            )
+        }
+        "mail2rust_merge" => {
+            let dest_str = arguments.get("destination").and_then(Value::as_str).unwrap_or("");
+            let dest_path = Path::new(dest_str);
+            let dest_existed = !dest_str.is_empty() && dest_path.exists();
+            let parent_existed = dest_path
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty() || p.exists());
+            RollbackSnapshot::new(
+                tool_name,
+                dest_str,
+                json!({
+                    "destination": dest_str,
+                    "dest_existed": dest_existed,
+                    "parent_existed": parent_existed,
+                }),
+                format!("Remove merged archive '{dest_str}'"),
+                !dest_existed,
+            )
+        }
+        _ => RollbackSnapshot::non_restorable(tool_name, "", json!({}), "Read-only tool does not mutate disk"),
+    }
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<(), McpToolError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if path.is_dir() {
+        std::fs::remove_dir_all(path).map_err(|e| {
+            McpToolError::ExecutionFailed(format!("failed removing directory '{}': {e}", path.display()))
+        })?;
+    } else {
+        std::fs::remove_file(path)
+            .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing file '{}': {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+fn prune_empty_parent_if_new(path: &Path, parent_existed: bool) {
+    if !parent_existed
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+        && std::fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none())
+    {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+fn rollback_legacy_tool(snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, JsonRpcError> {
+    match snapshot.action.as_str() {
+        "mail2rust_convert" => {
+            let dest_str = snapshot
+                .before_state
+                .get("destination")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&snapshot.target);
+            if dest_str.trim().is_empty() {
+                return Err(JsonRpcError::invalid_params(
+                    "missing 'destination' in rollback snapshot",
+                ));
+            }
+            let dest_existed = snapshot
+                .before_state
+                .get("dest_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dest_parent_existed = snapshot
+                .before_state
+                .get("dest_parent_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let prev_dest_bytes = if dest_existed {
+                let hex = snapshot
+                    .before_state
+                    .get("previous_dest_hex")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| JsonRpcError::invalid_params("missing 'previous_dest_hex' in rollback snapshot"))?;
+                Some(decode_hex(hex).map_err(JsonRpcError::from)?)
+            } else {
+                None
+            };
+            let chk_str = snapshot.before_state.get("checkpoint_file").and_then(Value::as_str);
+            let chk_existed = snapshot
+                .before_state
+                .get("checkpoint_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let checkpoint_parent_existed = snapshot
+                .before_state
+                .get("checkpoint_parent_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let prev_chk_bytes = if chk_str.is_some() && chk_existed {
+                let hex = snapshot
+                    .before_state
+                    .get("previous_checkpoint_hex")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        JsonRpcError::invalid_params("missing 'previous_checkpoint_hex' in rollback snapshot")
+                    })?;
+                Some(decode_hex(hex).map_err(JsonRpcError::from)?)
+            } else {
+                None
+            };
+
+            if !dry_run {
+                let dest_path = Path::new(dest_str);
+                let mut removed_dest = false;
+                if let Some(bytes) = prev_dest_bytes {
+                    std::fs::write(dest_path, &bytes).map_err(|e| {
+                        JsonRpcError::internal_error(format!("failed restoring destination '{}': {e}", dest_str))
+                    })?;
+                } else {
+                    remove_path_if_exists(dest_path).map_err(JsonRpcError::from)?;
+                    removed_dest = true;
+                }
+
+                let mut removed_chk: Option<&Path> = None;
+                if let Some(chk) = chk_str {
+                    let chk_path = Path::new(chk);
+                    if let Some(bytes) = prev_chk_bytes {
+                        std::fs::write(chk_path, &bytes).map_err(|e| {
+                            JsonRpcError::internal_error(format!("failed restoring checkpoint '{}': {e}", chk))
+                        })?;
+                    } else {
+                        remove_path_if_exists(chk_path).map_err(JsonRpcError::from)?;
+                        removed_chk = Some(chk_path);
+                    }
+                }
+
+                if removed_dest {
+                    prune_empty_parent_if_new(dest_path, dest_parent_existed);
+                }
+                if let Some(chk_path) = removed_chk {
+                    prune_empty_parent_if_new(chk_path, checkpoint_parent_existed);
+                }
+            }
+
+            Ok(json!({
+                "status": if dry_run { "dry_run" } else { "rolled_back" },
+                "action": snapshot.action,
+                "snapshot_id": snapshot.snapshot_id,
+                "destination": dest_str,
+                "dry_run": dry_run,
+            }))
+        }
+
+        "mail2rust_audit" => {
+            let csv_str = snapshot
+                .before_state
+                .get("output_csv")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&snapshot.target);
+            if csv_str.trim().is_empty() {
+                return Err(JsonRpcError::invalid_params(
+                    "missing 'output_csv' in rollback snapshot",
+                ));
+            }
+            let csv_existed = snapshot
+                .before_state
+                .get("csv_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let parent_existed = snapshot
+                .before_state
+                .get("parent_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let prev_csv = if csv_existed {
+                let text = snapshot
+                    .before_state
+                    .get("previous_csv")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| JsonRpcError::invalid_params("missing 'previous_csv' in rollback snapshot"))?;
+                Some(text.to_string())
+            } else {
+                None
+            };
+
+            if !dry_run {
+                let csv_path = Path::new(csv_str);
+                if let Some(text) = prev_csv {
+                    std::fs::write(csv_path, text.as_bytes()).map_err(|e| {
+                        JsonRpcError::internal_error(format!("failed restoring audit CSV '{}': {e}", csv_str))
+                    })?;
+                } else {
+                    remove_path_if_exists(csv_path).map_err(JsonRpcError::from)?;
+                    prune_empty_parent_if_new(csv_path, parent_existed);
+                }
+            }
+
+            Ok(json!({
+                "status": if dry_run { "dry_run" } else { "rolled_back" },
+                "action": snapshot.action,
+                "snapshot_id": snapshot.snapshot_id,
+                "output_csv": csv_str,
+                "dry_run": dry_run,
+            }))
+        }
+
+        "mail2rust_split" => {
+            let dest_dir_str = snapshot
+                .before_state
+                .get("destination_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&snapshot.target);
+            if dest_dir_str.trim().is_empty() {
+                return Err(JsonRpcError::invalid_params(
+                    "missing 'destination_dir' in rollback snapshot",
+                ));
+            }
+            let dir_existed = snapshot
+                .before_state
+                .get("dir_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let created_paths: Vec<&str> = snapshot
+                .before_state
+                .get("created_paths")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+
+            if !dry_run {
+                for p in &created_paths {
+                    remove_path_if_exists(Path::new(p)).map_err(JsonRpcError::from)?;
+                }
+                let dest_dir = Path::new(dest_dir_str);
+                if !dir_existed
+                    && dest_dir.is_dir()
+                    && std::fs::read_dir(dest_dir).is_ok_and(|mut it| it.next().is_none())
+                {
+                    let _ = std::fs::remove_dir(dest_dir);
+                }
+            }
+
+            Ok(json!({
+                "status": if dry_run { "dry_run" } else { "rolled_back" },
+                "action": snapshot.action,
+                "snapshot_id": snapshot.snapshot_id,
+                "destination_dir": dest_dir_str,
+                "removed_volumes": created_paths.len(),
+                "dry_run": dry_run,
+            }))
+        }
+
+        "mail2rust_merge" => {
+            let dest_str = snapshot
+                .before_state
+                .get("destination")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&snapshot.target);
+            if dest_str.trim().is_empty() {
+                return Err(JsonRpcError::invalid_params(
+                    "missing 'destination' in rollback snapshot",
+                ));
+            }
+            let dest_existed = snapshot
+                .before_state
+                .get("dest_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let parent_existed = snapshot
+                .before_state
+                .get("parent_existed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let prev_dest_bytes = if dest_existed {
+                let hex = snapshot
+                    .before_state
+                    .get("previous_dest_hex")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| JsonRpcError::invalid_params("missing 'previous_dest_hex' in rollback snapshot"))?;
+                Some(decode_hex(hex).map_err(JsonRpcError::from)?)
+            } else {
+                None
+            };
+
+            if !dry_run {
+                let dest_path = Path::new(dest_str);
+                if let Some(bytes) = prev_dest_bytes {
+                    std::fs::write(dest_path, &bytes).map_err(|e| {
+                        JsonRpcError::internal_error(format!("failed restoring destination '{}': {e}", dest_str))
+                    })?;
+                } else {
+                    remove_path_if_exists(dest_path).map_err(JsonRpcError::from)?;
+                    prune_empty_parent_if_new(dest_path, parent_existed);
+                }
+            }
+
+            Ok(json!({
+                "status": if dry_run { "dry_run" } else { "rolled_back" },
+                "action": snapshot.action,
+                "snapshot_id": snapshot.snapshot_id,
+                "destination": dest_str,
+                "dry_run": dry_run,
+            }))
+        }
+
+        other => Err(JsonRpcError::method_not_found(format!(
+            "unknown rollback action '{other}'"
+        ))),
+    }
+}
+
+fn parse_optional_bool_param(params: &serde_json::Map<String, Value>, key: &str) -> Result<bool, JsonRpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(JsonRpcError::invalid_params(format!(
+            "parameter '{key}' must be a boolean"
+        ))),
+    }
+}
+
+fn enforce_legacy_rollback_gate(
+    action: &str,
+    params: &serde_json::Map<String, Value>,
+    policy: PolicyMode,
+    dry_run: bool,
+) -> Result<(), JsonRpcError> {
+    match policy {
+        PolicyMode::ReadOnlyOnly => Err(JsonRpcError::policy_denied(format!(
+            "SAFETY REFUSAL: guap/rollback for '{action}' is blocked under ReadOnlyOnly policy"
+        ))),
+        PolicyMode::DryRunOnly => {
+            if dry_run {
+                Ok(())
+            } else {
+                Err(JsonRpcError::policy_denied(format!(
+                    "SAFETY REFUSAL: guap/rollback for '{action}' requires dry_run=true under DryRunOnly policy"
+                )))
+            }
+        }
+        PolicyMode::AllowMutating => {
+            if dry_run {
+                return Ok(());
+            }
+            if parse_optional_bool_param(params, "confirm_destructive")? {
+                Ok(())
+            } else {
+                Err(JsonRpcError::policy_denied(format!(
+                    "SAFETY REFUSAL: guap/rollback for '{action}' requires confirm_destructive=true under AllowMutating policy"
+                )))
+            }
+        }
     }
 }
 
@@ -782,7 +1480,10 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                     "result": {
                         "protocolVersion": MCP_PROTOCOL_VERSION,
                         "capabilities": {
-                            "tools": {}
+                            "tools": {},
+                            "experimental": {
+                                "guapRollback": true
+                            }
                         },
                         "serverInfo": {
                             "name": SERVER_NAME,
@@ -861,6 +1562,18 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                         })
                     });
                 }
+                if let Some(schema) = legacy_tool_schema(tool_name)
+                    && let Err(err) = validate_against_schema(&schema, arguments)
+                {
+                    let rpc_err = JsonRpcError::from(err);
+                    return id.map(|req_id| {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": rpc_err
+                        })
+                    });
+                }
                 if tool_name == "mail2rust_split"
                     && let Err(msg) = parse_max_volume_bytes(arguments)
                 {
@@ -878,11 +1591,13 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                     if let Some(obj) = preview_args.as_object_mut() {
                         obj.remove("confirm_destructive");
                     }
+                    let rollback_snapshot = build_legacy_dry_run_snapshot(tool_name, arguments);
                     Ok(json!({
                         "dry_run": true,
                         "tool": tool_name,
                         "applied": false,
-                        "arguments": preview_args
+                        "arguments": preview_args,
+                        "rollback_snapshot": rollback_snapshot
                     }))
                 } else {
                     call_tool(tool_name, arguments)
@@ -918,6 +1633,107 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                         }
                     }),
                 })
+            } else {
+                let reg = build_outlook_registry(policy);
+                reg.handle_jsonrpc_request(req)
+            }
+        }
+
+        "guap/rollback" => {
+            let req_id = id?;
+            if policy == PolicyMode::ReadOnlyOnly {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": JsonRpcError::policy_denied(
+                        "SAFETY REFUSAL: guap/rollback is blocked under ReadOnlyOnly policy"
+                    )
+                }));
+            }
+            let Some(params) = req.get("params").and_then(Value::as_object) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": JsonRpcError::invalid_params("guap/rollback requires a 'params' object")
+                }));
+            };
+            let Some(snapshot_val) = params.get("snapshot") else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": JsonRpcError::invalid_params("guap/rollback requires 'params.snapshot'")
+                }));
+            };
+            let snapshot: RollbackSnapshot = match serde_json::from_value(snapshot_val.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": JsonRpcError::invalid_params(format!("invalid rollback snapshot: {e}"))
+                    }));
+                }
+            };
+            if snapshot.action.trim().is_empty() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": JsonRpcError::invalid_params("rollback snapshot 'action' must not be empty")
+                }));
+            }
+            if !snapshot.restorable {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": JsonRpcError::invalid_params(format!(
+                        "rollback snapshot '{}' for action '{}' is marked non-restorable",
+                        snapshot.snapshot_id, snapshot.action
+                    ))
+                }));
+            }
+
+            if is_legacy_tool(&snapshot.action) {
+                let dry_run = match parse_optional_bool_param(params, "dry_run") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": e
+                        }));
+                    }
+                };
+                if let Err(e) = enforce_legacy_rollback_gate(&snapshot.action, params, policy, dry_run) {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": e
+                    }));
+                }
+                match rollback_legacy_tool(&snapshot, dry_run) {
+                    Ok(val) => {
+                        let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": text
+                                    }
+                                ],
+                                "structuredContent": val,
+                                "isError": false
+                            }
+                        }))
+                    }
+                    Err(rpc_err) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": rpc_err
+                    })),
+                }
             } else {
                 let reg = build_outlook_registry(policy);
                 reg.handle_jsonrpc_request(req)
@@ -1520,6 +2336,490 @@ mod tests {
                 &json!({ "source": "dummy.mbox", "destination_dir": "out", "max_volume_mb": u64::MAX })
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn test_initialize_advertises_guap_rollback_and_legacy_schema_precedence() {
+        let init_resp = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 400,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .unwrap();
+        assert_eq!(
+            init_resp["result"]["capabilities"]["experimental"]["guapRollback"],
+            true
+        );
+
+        // -32003 policy check MUST precede -32602 schema validation on legacy mutating tools
+        for (policy, args) in [
+            (PolicyMode::ReadOnlyOnly, json!({})),
+            (PolicyMode::DryRunOnly, json!({ "source": 123 })),
+            (
+                PolicyMode::AllowMutating,
+                json!({ "source": 123, "confirm_destructive": "false" }),
+            ),
+        ] {
+            let resp = handle_jsonrpc_request_with_policy(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 401,
+                    "method": "tools/call",
+                    "params": { "name": "mail2rust_convert", "arguments": args }
+                }),
+                policy,
+            )
+            .unwrap();
+            assert_eq!(resp["error"]["code"], -32003, "expected -32003 for {policy:?}: {resp}");
+        }
+
+        // With dry_run=true (policy passes), missing required or invalid type returns -32602
+        for (tool, args) in [
+            ("mail2rust_sniff", json!({})),
+            ("mail2rust_convert", json!({ "source": "a.mbox", "dry_run": true })),
+            (
+                "mail2rust_convert",
+                json!({
+                    "source": "a.mbox",
+                    "destination": "b.pst",
+                    "target_format": "zip",
+                    "dry_run": true
+                }),
+            ),
+            (
+                "mail2rust_merge",
+                json!({ "sources": [123], "destination": "m.pst", "dry_run": true }),
+            ),
+        ] {
+            let resp = handle_jsonrpc_request_with_policy(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 402,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+                PolicyMode::DryRunOnly,
+            )
+            .unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "expected -32602 for {tool}: {resp}");
+        }
+    }
+
+    #[test]
+    fn test_guap_rollback_policy_matrix_and_legacy_roundtrips() {
+        let cargo_manifest = env!("CARGO_MANIFEST_DIR");
+        let workspace_root = Path::new(cargo_manifest)
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let sample_mbox = workspace_root.join("samples/mbox/sample_mailbox.mbox");
+
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        // 1. Policy matrix on guap/rollback
+        let fake_snap = json!({
+            "snapshot_id": "rb-test-1",
+            "action": "mail2rust_convert",
+            "target": temp_dir.path().join("x.pst").to_string_lossy(),
+            "captured_at_utc": "2026-12-01T00:00:00Z",
+            "before_state": { "destination": temp_dir.path().join("x.pst").to_string_lossy(), "dest_existed": false },
+            "restore_hint": "Remove x.pst",
+            "restorable": true
+        });
+        assert_eq!(
+            handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 500, "method": "guap/rollback", "params": { "snapshot": fake_snap, "confirm_destructive": true } }),
+                PolicyMode::ReadOnlyOnly
+            )
+            .unwrap()["error"]["code"],
+            -32003
+        );
+        assert_eq!(
+            handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 501, "method": "guap/rollback", "params": { "snapshot": fake_snap } }),
+                PolicyMode::DryRunOnly
+            )
+            .unwrap()["error"]["code"],
+            -32003
+        );
+        assert_eq!(
+            handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 502, "method": "guap/rollback", "params": { "snapshot": fake_snap, "dry_run": true } }),
+                PolicyMode::DryRunOnly
+            )
+            .unwrap()["result"]["structuredContent"]["status"],
+            "dry_run"
+        );
+        assert_eq!(
+            handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 503, "method": "guap/rollback", "params": { "snapshot": fake_snap } }),
+                PolicyMode::AllowMutating
+            )
+            .unwrap()["error"]["code"],
+            -32003
+        );
+
+        let non_restorable = json!({
+            "snapshot_id": "rb-test-2",
+            "action": "mail2rust_convert",
+            "target": "x.pst",
+            "captured_at_utc": "2026-12-01T00:00:00Z",
+            "before_state": {},
+            "restore_hint": "Manual",
+            "restorable": false
+        });
+        assert_eq!(
+            handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 504, "method": "guap/rollback", "params": { "snapshot": non_restorable, "confirm_destructive": true } }),
+                PolicyMode::AllowMutating
+            )
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        // Non-restorable still yields -32003 first under ReadOnlyOnly
+        assert_eq!(
+            handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 505, "method": "guap/rollback", "params": { "snapshot": non_restorable } }),
+                PolicyMode::ReadOnlyOnly
+            )
+            .unwrap()["error"]["code"],
+            -32003
+        );
+
+        let unknown_action = json!({
+            "snapshot_id": "rb-test-3",
+            "action": "mail2rust_nonexistent",
+            "target": "x",
+            "captured_at_utc": "2026-12-01T00:00:00Z",
+            "before_state": {},
+            "restore_hint": "none",
+            "restorable": true
+        });
+        assert_eq!(
+            handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 506, "method": "guap/rollback", "params": { "snapshot": unknown_action, "confirm_destructive": true } }),
+                PolicyMode::AllowMutating
+            )
+            .unwrap()["error"]["code"],
+            -32601
+        );
+
+        // 2. Round-trip convert + checkpoint cleanup
+        let conv_pst = temp_dir.path().join("conv_rb").join("out.pst");
+        let conv_chk = temp_dir.path().join("conv.ckpt.json");
+        let conv_resp = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 510,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_convert",
+                    "arguments": {
+                        "source": sample_mbox.to_string_lossy(),
+                        "destination": conv_pst.to_string_lossy(),
+                        "checkpoint_file": conv_chk.to_string_lossy(),
+                        "confirm_destructive": true
+                    }
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        let conv_payload: Value =
+            serde_json::from_str(conv_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(conv_pst.is_file());
+        assert!(conv_chk.is_file());
+
+        let rb_conv = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 511,
+                "method": "guap/rollback",
+                "params": { "snapshot": conv_payload["rollback_snapshot"], "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert_eq!(rb_conv["result"]["structuredContent"]["status"], "rolled_back");
+        assert!(!conv_pst.exists());
+        assert!(!conv_pst.parent().unwrap().exists());
+        assert!(!conv_chk.exists());
+
+        // 3. Round-trip audit CSV (both newly created and pre-existing restored)
+        let audit_csv = temp_dir.path().join("audit_rb.csv");
+        std::fs::write(&audit_csv, "OLD_HEADER\n1,2\n").unwrap();
+        let audit_resp = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 512,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_audit",
+                    "arguments": {
+                        "path": sample_mbox.to_string_lossy(),
+                        "output_csv": audit_csv.to_string_lossy(),
+                        "confirm_destructive": true
+                    }
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        let audit_payload: Value =
+            serde_json::from_str(audit_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_ne!(std::fs::read_to_string(&audit_csv).unwrap(), "OLD_HEADER\n1,2\n");
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 513,
+                "method": "guap/rollback",
+                "params": { "snapshot": audit_payload["rollback_snapshot"], "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&audit_csv).unwrap(), "OLD_HEADER\n1,2\n");
+
+        // 4. Round-trip split + new dir cleanup
+        let split_dir = temp_dir.path().join("split_rb_dir");
+        let split_resp = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 514,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_split",
+                    "arguments": {
+                        "source": sample_mbox.to_string_lossy(),
+                        "destination_dir": split_dir.to_string_lossy(),
+                        "max_volume_mb": 5,
+                        "target_format": "mbox",
+                        "confirm_destructive": true
+                    }
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        let split_payload: Value =
+            serde_json::from_str(split_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(split_dir.is_dir());
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 515,
+                "method": "guap/rollback",
+                "params": { "snapshot": split_payload["rollback_snapshot"], "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert!(!split_dir.exists());
+
+        // 5. Round-trip merge cleanup
+        let merge_pst = temp_dir.path().join("merge_rb.pst");
+        let merge_resp = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 516,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_merge",
+                    "arguments": {
+                        "sources": [sample_mbox.to_string_lossy()],
+                        "destination": merge_pst.to_string_lossy(),
+                        "confirm_destructive": true
+                    }
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        let merge_payload: Value =
+            serde_json::from_str(merge_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(merge_pst.is_file());
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 517,
+                "method": "guap/rollback",
+                "params": { "snapshot": merge_payload["rollback_snapshot"], "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert!(!merge_pst.exists());
+
+        // 6. Outer dispatcher delegates guap/rollback to Outlook registry (NK2 roundtrip)
+        let fx = mail2rust_outlook::fixtures::generate_all_outlook_fixtures(temp_dir.path()).unwrap();
+        let orig_nk2 = std::fs::read(&fx.nk2_path).unwrap();
+        let nk2_resp = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 518,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_nk2_edit",
+                    "arguments": {
+                        "path": fx.nk2_path.to_string_lossy(),
+                        "add_email": "outer@titan.corp",
+                        "confirm_destructive": true
+                    }
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        let nk2_payload: Value =
+            serde_json::from_str(nk2_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_ne!(std::fs::read(&fx.nk2_path).unwrap(), orig_nk2);
+        let nk2_rb = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 519,
+                "method": "guap/rollback",
+                "params": { "snapshot": nk2_payload["rollback_snapshot"], "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert_eq!(nk2_rb["result"]["structuredContent"]["status"], "rolled_back");
+        assert_eq!(std::fs::read(&fx.nk2_path).unwrap(), orig_nk2);
+    }
+
+    #[test]
+    fn test_convert_rollback_prunes_new_parent_dir_with_colocated_checkpoint() {
+        let cargo_manifest = env!("CARGO_MANIFEST_DIR");
+        let workspace_root = Path::new(cargo_manifest)
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let sample_mbox = workspace_root.join("samples/mbox/sample_mailbox.mbox");
+
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        // Case 1: destination and checkpoint_file share a newly created parent directory
+        let new_dir = temp_dir.path().join("conv_with_chk");
+        let out_pst = new_dir.join("out.pst");
+        let chk_json = new_dir.join("chk.json");
+        assert!(!new_dir.exists());
+
+        let conv_resp = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 600,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_convert",
+                    "arguments": {
+                        "source": sample_mbox.to_string_lossy(),
+                        "destination": out_pst.to_string_lossy(),
+                        "checkpoint_file": chk_json.to_string_lossy(),
+                        "confirm_destructive": true
+                    }
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert_eq!(conv_resp["result"]["isError"], false);
+        let conv_payload: Value =
+            serde_json::from_str(conv_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(out_pst.is_file());
+        assert!(chk_json.is_file());
+        assert!(new_dir.is_dir());
+        assert_eq!(
+            conv_payload["rollback_snapshot"]["before_state"]["dest_parent_existed"],
+            false
+        );
+        assert_eq!(
+            conv_payload["rollback_snapshot"]["before_state"]["checkpoint_parent_existed"],
+            false
+        );
+
+        let rb_resp = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 601,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": conv_payload["rollback_snapshot"],
+                    "confirm_destructive": true
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert_eq!(rb_resp["result"]["isError"], false);
+        assert_eq!(rb_resp["result"]["structuredContent"]["status"], "rolled_back");
+        assert!(!out_pst.exists(), "converted PST must be removed");
+        assert!(!chk_json.exists(), "checkpoint file must be removed");
+        assert!(
+            !new_dir.exists(),
+            "newly created parent directory must be pruned after removing both files"
+        );
+
+        // Case 2: destination in existing dir, checkpoint_file in its own newly created parent directory
+        let existing_dir = temp_dir.path().join("existing_dest_dir");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let separate_chk_dir = temp_dir.path().join("separate_chk_dir");
+        let out_pst_2 = existing_dir.join("out2.pst");
+        let chk_json_2 = separate_chk_dir.join("chk2.json");
+
+        let conv_resp_2 = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 602,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_convert",
+                    "arguments": {
+                        "source": sample_mbox.to_string_lossy(),
+                        "destination": out_pst_2.to_string_lossy(),
+                        "checkpoint_file": chk_json_2.to_string_lossy(),
+                        "confirm_destructive": true
+                    }
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert_eq!(conv_resp_2["result"]["isError"], false);
+        let conv_payload_2: Value =
+            serde_json::from_str(conv_resp_2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(out_pst_2.is_file());
+        assert!(chk_json_2.is_file());
+        assert_eq!(
+            conv_payload_2["rollback_snapshot"]["before_state"]["dest_parent_existed"],
+            true
+        );
+        assert_eq!(
+            conv_payload_2["rollback_snapshot"]["before_state"]["checkpoint_parent_existed"],
+            false
+        );
+
+        let rb_resp_2 = handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 603,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": conv_payload_2["rollback_snapshot"],
+                    "confirm_destructive": true
+                }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap();
+        assert_eq!(rb_resp_2["result"]["structuredContent"]["status"], "rolled_back");
+        assert!(!out_pst_2.exists());
+        assert!(!chk_json_2.exists());
+        assert!(existing_dir.is_dir(), "pre-existing destination parent dir must remain");
+        assert!(
+            !separate_chk_dir.exists(),
+            "newly created checkpoint parent dir must be pruned"
         );
     }
 }

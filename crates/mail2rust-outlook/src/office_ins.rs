@@ -1,7 +1,7 @@
 use crate::error::{OutlookError, OutlookResult, ScanWarning};
 use crate::nk2::query_provider_to_json;
 use crate::regf::{RegKeyNode, RegValue, RegfHive};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -723,6 +724,20 @@ pub fn toggle_office_addin(
     Ok((target.registry_path, target.load_behavior, new_behavior as i32))
 }
 
+/// Sets an Office add-in's `LoadBehavior` DWORD at `registry_path` via `RegistryBackend`.
+pub fn set_office_addin_load_behavior(
+    backend: &dyn RegistryBackend,
+    registry_path: &str,
+    load_behavior: u32,
+    dry_run: bool,
+) -> OutlookResult<()> {
+    let (root, rel_path) = parse_registry_path(registry_path)?;
+    if !dry_run {
+        backend.set_dword(root, &rel_path, "LoadBehavior", load_behavior)?;
+    }
+    Ok(())
+}
+
 fn parse_registry_path(full: &str) -> OutlookResult<(HiveRoot, String)> {
     if let Some(rest) = full.strip_prefix("HKCU\\") {
         Ok((HiveRoot::Hkcu, rest.to_string()))
@@ -913,7 +928,45 @@ impl ActionCommand for OfficeAddinsListCommand {
 }
 
 /// Mutating MCP `ActionCommand` for `mail2rust_office_addins_toggle`.
-pub struct OfficeAddinsToggleCommand;
+pub struct OfficeAddinsToggleCommand {
+    backend: Option<Arc<dyn RegistryBackend>>,
+}
+
+impl Default for OfficeAddinsToggleCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OfficeAddinsToggleCommand {
+    pub fn new() -> Self {
+        Self { backend: None }
+    }
+
+    pub fn with_backend(backend: Arc<dyn RegistryBackend>) -> Self {
+        Self { backend: Some(backend) }
+    }
+
+    fn run_with_backend<F, T>(&self, f: F) -> Result<T, McpToolError>
+    where
+        F: FnOnce(&dyn RegistryBackend) -> Result<T, McpToolError>,
+    {
+        if let Some(ref backend) = self.backend {
+            return f(backend.as_ref());
+        }
+        #[cfg(windows)]
+        {
+            let backend = LiveWindowsRegistry;
+            f(&backend)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(McpToolError::ExecutionFailed(
+                "Live Registry toggle is only available on Windows".to_string(),
+            ))
+        }
+    }
+}
 
 impl ActionCommand for OfficeAddinsToggleCommand {
     fn command_id(&self) -> &'static str {
@@ -940,6 +993,10 @@ impl ActionCommand for OfficeAddinsToggleCommand {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let prog_id = args
             .get("prog_id")
@@ -951,25 +1008,77 @@ impl ActionCommand for OfficeAddinsToggleCommand {
             .ok_or_else(|| McpToolError::InvalidParams("Missing required boolean 'enable'".to_string()))?;
         let app = args.get("app").and_then(Value::as_str);
 
-        #[cfg(windows)]
-        {
-            let backend = LiveWindowsRegistry;
-            let (reg_path, old_val, new_val) = toggle_office_addin(&backend, prog_id, app, enable, dry_run)
+        self.run_with_backend(|backend| {
+            let (reg_path, old_val, new_val) = toggle_office_addin(backend, prog_id, app, enable, dry_run)
                 .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+            let restorable = old_val >= 0;
+            let restore_hint = if restorable {
+                format!("Restore LoadBehavior={old_val} at '{reg_path}'")
+            } else {
+                format!("Previous LoadBehavior was unavailable ({old_val}); cannot auto-restore '{reg_path}'")
+            };
+            let snapshot = RollbackSnapshot::new(
+                self.command_id(),
+                &reg_path,
+                json!({
+                    "prog_id": prog_id,
+                    "registry_path": reg_path,
+                    "previous_load_behavior": old_val,
+                    "new_load_behavior": new_val,
+                }),
+                restore_hint,
+                restorable,
+            );
             Ok(json!({
                 "status": if dry_run { "dry_run" } else { "updated" },
                 "prog_id": prog_id,
                 "registry_path": reg_path,
                 "previous_load_behavior": old_val,
                 "new_load_behavior": new_val,
+                "rollback_snapshot": snapshot,
             }))
+        })
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is not restorable",
+                snapshot.snapshot_id
+            )));
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (prog_id, enable, app, dry_run);
-            Err(McpToolError::ExecutionFailed(
-                "Live Registry toggle is only available on Windows".to_string(),
-            ))
+        let registry_path = snapshot
+            .before_state
+            .get("registry_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&snapshot.target);
+        if registry_path.trim().is_empty() {
+            return Err(McpToolError::InvalidParams(
+                "missing 'registry_path' in rollback snapshot".to_string(),
+            ));
         }
+        let prev_i64 = snapshot
+            .before_state
+            .get("previous_load_behavior")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                McpToolError::InvalidParams("missing 'previous_load_behavior' in rollback snapshot".to_string())
+            })?;
+        let prev_dword = u32::try_from(prev_i64)
+            .map_err(|_| McpToolError::InvalidParams(format!("invalid 'previous_load_behavior' value {prev_i64}")))?;
+
+        self.run_with_backend(|backend| {
+            set_office_addin_load_behavior(backend, registry_path, prev_dword, dry_run)
+                .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+            Ok(json!({
+                "status": if dry_run { "dry_run" } else { "rolled_back" },
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "registry_path": registry_path,
+                "restored_load_behavior": prev_dword,
+                "dry_run": dry_run,
+            }))
+        })
     }
 }

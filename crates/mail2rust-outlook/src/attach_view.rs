@@ -4,7 +4,7 @@ use crate::nk2::query_provider_to_json;
 use crate::pst_ext::{load_messages_from_source, strip_pst_to_file};
 use chrono::{DateTime, Utc};
 use guap_export::{CustodyLeaf, CustodyManifest, build_custody_manifest, sha256_hex, write_custody_manifest_json};
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpToolError, RollbackSnapshot};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, TableData, TableError, TableProvider, TableQuery, TableSchema, apply_query,
 };
@@ -459,6 +459,10 @@ impl ActionCommand for OutlookAttachExtractCommand {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let src = args
             .get("source")
@@ -477,22 +481,154 @@ impl ActionCommand for OutlookAttachExtractCommand {
         }
         let recs = collect_attachments(Path::new(src), &att_filter)
             .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+
+        let dest_path = Path::new(dest);
+        let dir_existed = dest_path.exists();
+        let manifest_path = dest_path.join("custody_manifest.json");
+        let manifest_existed = manifest_path.exists();
+        let previous_manifest = if manifest_existed {
+            fs::read_to_string(&manifest_path).ok()
+        } else {
+            None
+        };
+        let restorable = !manifest_existed || previous_manifest.is_some();
+
         if dry_run {
+            let snapshot = RollbackSnapshot::new(
+                self.command_id(),
+                dest,
+                json!({
+                    "extract_dir": dest,
+                    "dir_existed": dir_existed,
+                    "manifest_existed": manifest_existed,
+                    "manifest_path": manifest_path.display().to_string(),
+                    "previous_manifest": previous_manifest,
+                    "created_files": [],
+                }),
+                format!("Remove extracted attachments and custody_manifest.json in '{dest}'"),
+                restorable,
+            );
             return Ok(json!({
                 "status": "dry_run",
                 "matched_attachments": recs.len(),
                 "total_bytes": recs.iter().map(|r| r.size_bytes as u64).sum::<u64>(),
                 "extract_dir": dest,
+                "rollback_snapshot": snapshot,
             }));
         }
-        let result = extract_attachments_to_dir(&recs, Path::new(dest))
-            .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+        let result =
+            extract_attachments_to_dir(&recs, dest_path).map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+        let created_files: Vec<String> = result.extracted_files.iter().map(|p| p.display().to_string()).collect();
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            dest,
+            json!({
+                "extract_dir": dest,
+                "dir_existed": dir_existed,
+                "manifest_existed": manifest_existed,
+                "manifest_path": result.manifest_path.display().to_string(),
+                "previous_manifest": previous_manifest,
+                "created_files": created_files,
+            }),
+            format!(
+                "Delete {} extracted file(s) and restore/remove custody_manifest.json in '{dest}'",
+                result.extracted_files.len()
+            ),
+            restorable,
+        );
         Ok(json!({
             "status": "extracted",
             "extracted_count": result.extracted_files.len(),
             "total_bytes": result.total_bytes,
             "merkle_root_sha256": result.manifest.merkle_root_sha256,
             "manifest_path": result.manifest_path.display().to_string(),
+            "rollback_snapshot": snapshot,
+        }))
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is not restorable",
+                snapshot.snapshot_id
+            )));
+        }
+        let extract_dir_str = snapshot
+            .before_state
+            .get("extract_dir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&snapshot.target);
+        if extract_dir_str.trim().is_empty() {
+            return Err(McpToolError::InvalidParams(
+                "missing 'extract_dir' in attach_extract rollback snapshot".to_string(),
+            ));
+        }
+        let extract_dir = Path::new(extract_dir_str);
+        let dir_existed = snapshot
+            .before_state
+            .get("dir_existed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let manifest_existed = snapshot
+            .before_state
+            .get("manifest_existed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let manifest_path_str = snapshot
+            .before_state
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| extract_dir.join("custody_manifest.json"));
+        let previous_manifest = snapshot.before_state.get("previous_manifest").and_then(Value::as_str);
+        if manifest_existed && previous_manifest.is_none() {
+            return Err(McpToolError::InvalidParams(
+                "missing 'previous_manifest' for pre-existing custody_manifest.json".to_string(),
+            ));
+        }
+        let created_files: Vec<&str> = snapshot
+            .before_state
+            .get("created_files")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+
+        let mut removed_count = 0usize;
+        if !dry_run {
+            for file_str in &created_files {
+                let p = Path::new(file_str);
+                if p.exists() {
+                    fs::remove_file(p).map_err(|e| {
+                        McpToolError::ExecutionFailed(format!("failed removing extracted file '{}': {e}", p.display()))
+                    })?;
+                    removed_count += 1;
+                }
+            }
+            if manifest_existed {
+                if let Some(prev) = previous_manifest {
+                    fs::write(&manifest_path_str, prev).map_err(|e| {
+                        McpToolError::ExecutionFailed(format!("failed restoring custody_manifest.json: {e}"))
+                    })?;
+                }
+            } else if manifest_path_str.exists() {
+                fs::remove_file(&manifest_path_str).map_err(|e| {
+                    McpToolError::ExecutionFailed(format!("failed removing custody_manifest.json: {e}"))
+                })?;
+            }
+            if !dir_existed && extract_dir.is_dir() && fs::read_dir(extract_dir).is_ok_and(|mut it| it.next().is_none())
+            {
+                let _ = fs::remove_dir(extract_dir);
+            }
+        }
+
+        Ok(json!({
+            "status": if dry_run { "dry_run" } else { "rolled_back" },
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "extract_dir": extract_dir_str,
+            "removed_files": if dry_run { created_files.len() } else { removed_count },
+            "dry_run": dry_run,
         }))
     }
 }
@@ -527,7 +663,13 @@ impl ActionCommand for OutlookAttachStripCommand {
         })
     }
 
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        const MAX_INLINE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+
         let src = args
             .get("source")
             .and_then(Value::as_str)
@@ -541,13 +683,210 @@ impl ActionCommand for OutlookAttachStripCommand {
         if let Some(arr) = args.get("extensions").and_then(Value::as_array) {
             att_filter.extensions = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
         }
-        let (dest, count) = strip_attachments_from_source(Path::new(src), output, &att_filter, in_place, dry_run)
+
+        let src_path = Path::new(src);
+        let resolved_dest = match output {
+            Some(p) => p.to_path_buf(),
+            None if in_place => src_path.to_path_buf(),
+            None => {
+                let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("mailbox");
+                let ext = src_path.extension().and_then(|s| s.to_str()).unwrap_or("pst");
+                src_path.with_file_name(format!("{stem}_stripped.{ext}"))
+            }
+        };
+        let in_place_active = src_path == resolved_dest;
+        let dest_existed = resolved_dest.exists();
+        let parent_existed = resolved_dest
+            .parent()
+            .is_none_or(|p| p.as_os_str().is_empty() || p.exists());
+        let fmt = FormatSniffer::sniff_path(src_path);
+        let backup_path = if in_place_active {
+            match fmt {
+                MailboxFormat::Msg => Some(resolved_dest.with_extension("msg.bak")),
+                MailboxFormat::Pst | MailboxFormat::Ost => Some(resolved_dest.with_extension("pst.bak")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let previous_hex = if !in_place_active && dest_existed {
+            fs::metadata(&resolved_dest)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
+                .and_then(|_| fs::read(&resolved_dest).ok())
+                .map(|bytes| crate::encode_hex(&bytes))
+        } else {
+            None
+        };
+
+        let (dest, count) = strip_attachments_from_source(src_path, output, &att_filter, in_place, dry_run)
             .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+
+        let no_op = in_place_active
+            && if dry_run {
+                count == 0
+            } else {
+                !backup_path.as_ref().is_some_and(|p| p.exists())
+            };
+
+        let restorable = if no_op {
+            true
+        } else if in_place_active {
+            backup_path.is_some()
+        } else {
+            !dest_existed || previous_hex.is_some()
+        };
+
+        let restore_hint = if no_op {
+            format!("No-op: '{}' was unchanged (0 attachments stripped)", dest.display())
+        } else if in_place_active {
+            format!(
+                "Restore '{}' from '{}'",
+                dest.display(),
+                backup_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            )
+        } else if dest_existed {
+            format!("Restore pre-existing destination '{}'", dest.display())
+        } else {
+            format!("Delete stripped copy '{}'", dest.display())
+        };
+
+        let snapshot = RollbackSnapshot::new(
+            self.command_id(),
+            dest.display().to_string(),
+            json!({
+                "destination": dest.display().to_string(),
+                "in_place": in_place_active,
+                "no_op": no_op,
+                "dest_existed": dest_existed,
+                "parent_existed": parent_existed,
+                "backup_path": backup_path.as_ref().map(|p| p.display().to_string()),
+                "previous_hex": previous_hex,
+            }),
+            restore_hint,
+            restorable,
+        );
+
         Ok(json!({
             "status": if dry_run { "dry_run" } else { "stripped" },
             "source": src,
             "destination": dest.display().to_string(),
             "stripped_attachments": count,
+            "rollback_snapshot": snapshot,
+        }))
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        if !snapshot.restorable {
+            return Err(McpToolError::InvalidParams(format!(
+                "rollback snapshot '{}' is not restorable",
+                snapshot.snapshot_id
+            )));
+        }
+        let dest_str = snapshot
+            .before_state
+            .get("destination")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&snapshot.target);
+        if dest_str.trim().is_empty() {
+            return Err(McpToolError::InvalidParams(
+                "missing 'destination' in attach_strip rollback snapshot".to_string(),
+            ));
+        }
+        let dest_path = Path::new(dest_str);
+        let no_op = snapshot
+            .before_state
+            .get("no_op")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let in_place = snapshot
+            .before_state
+            .get("in_place")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dest_existed = snapshot
+            .before_state
+            .get("dest_existed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let parent_existed = snapshot
+            .before_state
+            .get("parent_existed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        if no_op {
+            return Ok(json!({
+                "status": if dry_run { "dry_run" } else { "rolled_back" },
+                "action": self.command_id(),
+                "snapshot_id": snapshot.snapshot_id,
+                "destination": dest_str,
+                "no_op": true,
+                "dry_run": dry_run,
+            }));
+        }
+
+        if in_place {
+            let bak_str = snapshot
+                .before_state
+                .get("backup_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    McpToolError::InvalidParams("missing 'backup_path' in attach_strip rollback snapshot".to_string())
+                })?;
+            let bak_path = Path::new(bak_str);
+            if !dry_run {
+                if !bak_path.is_file() {
+                    return Err(McpToolError::ExecutionFailed(format!(
+                        "strip backup file not found: {}",
+                        bak_path.display()
+                    )));
+                }
+                fs::copy(bak_path, dest_path)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring strip backup: {e}")))?;
+                fs::remove_file(bak_path)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing strip backup: {e}")))?;
+            }
+        } else if dest_existed {
+            let prev_hex = snapshot
+                .before_state
+                .get("previous_hex")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    McpToolError::InvalidParams("missing 'previous_hex' in attach_strip rollback snapshot".to_string())
+                })?;
+            let prev_bytes = crate::decode_hex(prev_hex)?;
+            if !dry_run {
+                fs::write(dest_path, &prev_bytes)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring destination: {e}")))?;
+            }
+        } else if !dry_run {
+            if dest_path.exists() {
+                fs::remove_file(dest_path)
+                    .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing stripped copy: {e}")))?;
+            }
+            if !parent_existed
+                && let Some(parent) = dest_path.parent()
+                && !parent.as_os_str().is_empty()
+                && parent.is_dir()
+                && fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none())
+            {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+
+        Ok(json!({
+            "status": if dry_run { "dry_run" } else { "rolled_back" },
+            "action": self.command_id(),
+            "snapshot_id": snapshot.snapshot_id,
+            "destination": dest_str,
+            "in_place": in_place,
+            "dry_run": dry_run,
         }))
     }
 }

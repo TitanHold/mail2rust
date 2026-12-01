@@ -36,7 +36,8 @@ pub use office_ins::LiveWindowsRegistry;
 pub use office_ins::{
     HiveRoot, MockRegistryBackend, OfficeAddinRecord, OfficeAddinsListCommand, OfficeAddinsTableProvider,
     OfficeAddinsToggleCommand, OfficeScanReport, OfflineRegfBackend, RegistryBackend, check_pe_authenticode_bytes,
-    check_pe_authenticode_present, default_appdata_microsoft_dir, scan_office_addins, toggle_office_addin,
+    check_pe_authenticode_present, default_appdata_microsoft_dir, scan_office_addins, set_office_addin_load_behavior,
+    toggle_office_addin,
 };
 pub use pst_ext::{PstContactRaw, extract_pst_contacts, load_messages_from_source, strip_pst_to_file};
 pub use regf::{RegKeyNode, RegValue, RegfHive, build_synthetic_regf_hive};
@@ -44,6 +45,43 @@ pub use stat_view::{
     OutlookStatsCommand, StatRecord, StatsGroupBy, StatsOptions, StatsTableProvider, aggregate_messages_stats,
     compute_mailbox_stats,
 };
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>, guap_mcp::McpToolError> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(guap_mcp::McpToolError::InvalidParams(
+            "invalid hex payload length in rollback snapshot".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, guap_mcp::McpToolError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(guap_mcp::McpToolError::InvalidParams(
+            "invalid hex character in rollback snapshot".to_string(),
+        )),
+    }
+}
 
 /// Registers all Outlook & Office `ActionCommand`s (read-only + mutating) into a `guap_mcp::McpServerRegistry`.
 pub fn register_outlook_mcp_commands(registry: &mut McpServerRegistry) {
@@ -55,7 +93,7 @@ pub fn register_outlook_mcp_commands(registry: &mut McpServerRegistry) {
     registry.register_action(Arc::new(OutlookStatsCommand));
     registry.register_action(Arc::new(OutlookContactsCommand));
     registry.register_action(Arc::new(OfficeAddinsListCommand));
-    registry.register_action(Arc::new(OfficeAddinsToggleCommand));
+    registry.register_action(Arc::new(OfficeAddinsToggleCommand::new()));
 }
 
 #[cfg(test)]
@@ -847,5 +885,234 @@ mod tests {
         base.save_atomic(&dat_path, true).unwrap();
         assert!(dir.path().join("Stream_Autocomplete_0.dat.bak").exists());
         assert!(!dir.path().join("Stream_Autocomplete_0.nk2.bak").exists());
+    }
+
+    #[test]
+    fn outlook_mutating_commands_support_roundtrip_rollback() {
+        let dir = tempdir().unwrap();
+        let fx = generate_all_outlook_fixtures(dir.path()).unwrap();
+
+        // 1. OfficeAddinsToggleCommand via MockRegistryBackend (exact non-default DWORD=8 restored)
+        let mock = Arc::new(MockRegistryBackend::default());
+        let mut addin_vals = BTreeMap::new();
+        addin_vals.insert("FriendlyName".to_string(), RegValue::String("Mock Addin".to_string()));
+        addin_vals.insert("LoadBehavior".to_string(), RegValue::Dword(8));
+        mock.insert_key(
+            HiveRoot::Hkcu,
+            "Software\\Microsoft\\Office\\Outlook\\Addins\\Mock.RollbackAddin",
+            addin_vals,
+        );
+
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        reg.register_action(Arc::new(OfficeAddinsToggleCommand::with_backend(mock.clone())));
+        register_outlook_mcp_commands(&mut reg);
+
+        let toggle_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail2rust_office_addins_toggle",
+                    "arguments": {
+                        "prog_id": "Mock.RollbackAddin",
+                        "enable": false,
+                        "confirm_destructive": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(toggle_resp["result"]["isError"], false);
+        let toggle_payload: serde_json::Value =
+            serde_json::from_str(toggle_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(toggle_payload["previous_load_behavior"], 8);
+        assert_eq!(toggle_payload["new_load_behavior"], 0);
+        let toggle_snap = toggle_payload["rollback_snapshot"].clone();
+        assert_eq!(toggle_snap["restorable"], true);
+        assert_eq!(scan_office_addins(mock.as_ref(), None).addins[0].load_behavior, 0);
+
+        // Dry-run rollback leaves DWORD at 0
+        let toggle_rb_dry = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "guap/rollback",
+                "params": { "snapshot": toggle_snap, "dry_run": true }
+            }))
+            .unwrap();
+        assert_eq!(toggle_rb_dry["result"]["structuredContent"]["status"], "dry_run");
+        assert_eq!(scan_office_addins(mock.as_ref(), None).addins[0].load_behavior, 0);
+
+        // Live rollback restores exact DWORD=8
+        let toggle_rb_live = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "guap/rollback",
+                "params": { "snapshot": toggle_snap, "confirm_destructive": true }
+            }))
+            .unwrap();
+        assert_eq!(toggle_rb_live["result"]["structuredContent"]["status"], "rolled_back");
+        assert_eq!(
+            toggle_rb_live["result"]["structuredContent"]["restored_load_behavior"],
+            8
+        );
+        assert_eq!(scan_office_addins(mock.as_ref(), None).addins[0].load_behavior, 8);
+
+        // 2. Nk2EditCommand: in-place (.bak) and copy output
+        let orig_nk2_bytes = std::fs::read(&fx.nk2_path).unwrap();
+        let nk2_inplace_res = reg
+            .dispatch(
+                "mail2rust_nk2_edit",
+                &json!({
+                    "path": fx.nk2_path.to_string_lossy(),
+                    "add_email": "new.person@titan.corp",
+                    "confirm_destructive": true
+                }),
+            )
+            .unwrap();
+        assert_ne!(std::fs::read(&fx.nk2_path).unwrap(), orig_nk2_bytes);
+        let bak_nk2 = std::path::PathBuf::from(format!("{}.bak", fx.nk2_path.display()));
+        assert!(bak_nk2.is_file());
+
+        let nk2_rb = reg
+            .dispatch_rollback(&json!({
+                "snapshot": nk2_inplace_res["rollback_snapshot"],
+                "confirm_destructive": true
+            }))
+            .unwrap();
+        assert_eq!(nk2_rb["status"], "rolled_back");
+        assert_eq!(std::fs::read(&fx.nk2_path).unwrap(), orig_nk2_bytes);
+        assert!(!bak_nk2.exists());
+
+        let nk2_copy = dir.path().join("nk2_copy_dir").join("copied.nk2");
+        let nk2_copy_res = reg
+            .dispatch(
+                "mail2rust_nk2_edit",
+                &json!({
+                    "path": fx.nk2_path.to_string_lossy(),
+                    "output": nk2_copy.to_string_lossy(),
+                    "dedup": true,
+                    "confirm_destructive": true
+                }),
+            )
+            .unwrap();
+        assert!(nk2_copy.is_file());
+        reg.dispatch_rollback(&json!({
+            "snapshot": nk2_copy_res["rollback_snapshot"],
+            "confirm_destructive": true
+        }))
+        .unwrap();
+        assert!(!nk2_copy.exists());
+        assert!(!nk2_copy.parent().unwrap().exists());
+
+        // 3. OutlookAttachExtractCommand: new dir cleanup + pre-existing manifest restore
+        let extract_new = dir.path().join("rb_extract_new");
+        let ext_res = reg
+            .dispatch(
+                "mail2rust_outlook_attach_extract",
+                &json!({
+                    "source": fx.pst_path.to_string_lossy(),
+                    "extract_dir": extract_new.to_string_lossy(),
+                    "confirm_destructive": true
+                }),
+            )
+            .unwrap();
+        assert!(extract_new.join("custody_manifest.json").is_file());
+        reg.dispatch_rollback(&json!({
+            "snapshot": ext_res["rollback_snapshot"],
+            "confirm_destructive": true
+        }))
+        .unwrap();
+        assert!(!extract_new.exists());
+
+        let extract_existing = dir.path().join("rb_extract_existing");
+        std::fs::create_dir_all(&extract_existing).unwrap();
+        let existing_manifest = extract_existing.join("custody_manifest.json");
+        std::fs::write(&existing_manifest, "{\"preserved\":true}").unwrap();
+        let ext_existing_res = reg
+            .dispatch(
+                "mail2rust_outlook_attach_extract",
+                &json!({
+                    "source": fx.pst_path.to_string_lossy(),
+                    "extract_dir": extract_existing.to_string_lossy(),
+                    "confirm_destructive": true
+                }),
+            )
+            .unwrap();
+        reg.dispatch_rollback(&json!({
+            "snapshot": ext_existing_res["rollback_snapshot"],
+            "confirm_destructive": true
+        }))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&existing_manifest).unwrap(),
+            "{\"preserved\":true}"
+        );
+
+        // 4. OutlookAttachStripCommand: in-place MSG (.msg.bak), in-place PST (.pst.bak), and copy
+        let orig_msg_bytes = std::fs::read(&fx.msg_path).unwrap();
+        let msg_strip_res = reg
+            .dispatch(
+                "mail2rust_outlook_attach_strip",
+                &json!({
+                    "source": fx.msg_path.to_string_lossy(),
+                    "in_place": true,
+                    "extensions": ["pdf"],
+                    "confirm_destructive": true
+                }),
+            )
+            .unwrap();
+        assert_ne!(std::fs::read(&fx.msg_path).unwrap(), orig_msg_bytes);
+        assert!(fx.msg_path.with_extension("msg.bak").is_file());
+        reg.dispatch_rollback(&json!({
+            "snapshot": msg_strip_res["rollback_snapshot"],
+            "confirm_destructive": true
+        }))
+        .unwrap();
+        assert_eq!(std::fs::read(&fx.msg_path).unwrap(), orig_msg_bytes);
+        assert!(!fx.msg_path.with_extension("msg.bak").exists());
+
+        let orig_pst_bytes = std::fs::read(&fx.pst_path).unwrap();
+        let pst_strip_res = reg
+            .dispatch(
+                "mail2rust_outlook_attach_strip",
+                &json!({
+                    "source": fx.pst_path.to_string_lossy(),
+                    "in_place": true,
+                    "extensions": ["pdf"],
+                    "confirm_destructive": true
+                }),
+            )
+            .unwrap();
+        assert_ne!(std::fs::read(&fx.pst_path).unwrap(), orig_pst_bytes);
+        assert!(fx.pst_path.with_extension("pst.bak").is_file());
+        reg.dispatch_rollback(&json!({
+            "snapshot": pst_strip_res["rollback_snapshot"],
+            "confirm_destructive": true
+        }))
+        .unwrap();
+        assert_eq!(std::fs::read(&fx.pst_path).unwrap(), orig_pst_bytes);
+        assert!(!fx.pst_path.with_extension("pst.bak").exists());
+
+        let stripped_copy = dir.path().join("stripped_copy.pst");
+        let copy_strip_res = reg
+            .dispatch(
+                "mail2rust_outlook_attach_strip",
+                &json!({
+                    "source": fx.pst_path.to_string_lossy(),
+                    "output": stripped_copy.to_string_lossy(),
+                    "extensions": ["pdf"],
+                    "confirm_destructive": true
+                }),
+            )
+            .unwrap();
+        assert!(stripped_copy.is_file());
+        reg.dispatch_rollback(&json!({
+            "snapshot": copy_strip_res["rollback_snapshot"],
+            "confirm_destructive": true
+        }))
+        .unwrap();
+        assert!(!stripped_copy.exists());
     }
 }
