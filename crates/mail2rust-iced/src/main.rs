@@ -60,11 +60,25 @@ where
 const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_32x32.rgba");
 
 fn build_cockpit_host() -> TableProvidersWorkbenchHost {
+    let empty_nk2 = mail2rust_outlook::Nk2Archive {
+        meta_major: 0,
+        meta_minor: 0,
+        entries: Vec::new(),
+        footer: Vec::new(),
+    };
     TableProvidersWorkbenchHost::new(
         "mail2rust",
         "mail2rust — Pure-Rust Email & MS-PST Studio",
         UiPolicyPosture::DryRunOnly,
-        vec![Arc::new(mail2rust_outlook::ContactsTableProvider::from_records(&[]))],
+        vec![
+            Arc::new(mail2rust_outlook::ContactsTableProvider::from_records(&[])),
+            Arc::new(mail2rust_outlook::AttachTableProvider::from_records(&[])),
+            Arc::new(mail2rust_outlook::StatsTableProvider::from_records(&[])),
+            Arc::new(mail2rust_outlook::Nk2TableProvider::from_archive(&empty_nk2)),
+            Arc::new(mail2rust_outlook::OfficeAddinsTableProvider::from_report(
+                mail2rust_outlook::OfficeScanReport::default(),
+            )),
+        ],
     )
 }
 
@@ -117,7 +131,9 @@ mod tests {
 
     #[test]
     fn standalone_cockpit_initializes_with_contacts_provider_and_dry_run_posture() {
-        let app = IcedCockpitApp::new(build_cockpit_host(), GuapShellMode::StandaloneSuite);
+        let host = build_cockpit_host();
+        assert_eq!(host.providers().len(), 5);
+        let app = IcedCockpitApp::new(host, GuapShellMode::StandaloneSuite);
         assert!(!app.state().ai_drawer_open);
         assert_eq!(app.state().selected_suite, "mail2rust");
         assert_eq!(app.state().selected_tool, "mail2rust_outlook_contacts");
