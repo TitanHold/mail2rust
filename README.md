@@ -501,12 +501,14 @@ mail2rust office addins list --hive NTUSER.DAT --format json
 
 ### 17. Model Context Protocol (MCP) for Autonomous AI Agents (`mail2rust mcp`)
 
-`mail2rust` includes a built-in policy-gated [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, Windsurf, AutoGPT) to inspect, validate, convert, audit, split, and merge mailbox datasets using standardized JSON-RPC 2.0 tools over `stdio` (**15 total tools: `8` read-only + `7` mutating**).
+`mail2rust` includes a built-in policy-gated [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server allowing LLM agents (Claude Desktop, Cursor, Google Antigravity, Windsurf, AutoGPT) to inspect, validate, convert, audit, split, merge, and run Outlook/Office operations using standardized JSON-RPC 2.0 tools over `stdio` (**15 total tools: `8` read-only + `7` mutating; exact tool count unchanged**) and advertising `capabilities.experimental.guapRollback = true` in `initialize`.
 
-#### Policy Modes & `-32003` Safety Gating (`guap-mcp`)
+#### Policy Modes, Schema Validation & `guap/rollback` (`guap-mcp`)
 - **Default (`ReadOnlyOnly`)**: All **8 read-only tools** execute freely. All **7 mutating / disk-writing tools** (plus `mail2rust_audit` when `output_csv` is specified) fail closed with **JSON-RPC error `-32003` (`SAFETY REFUSAL`)**.
 - **`--dry-run-only` (`DryRunOnly`)**: Permits `dry_run: true` previews of mutating tools while denying all live disk/registry writes (`-32003`); takes fail-safer precedence over `--allow-mutating`.
 - **`--allow-mutating` (`AllowMutating`)**: Permits mutating tools/flags only when `confirm_destructive: true` is passed explicitly (otherwise returns `-32003`).
+- **Policy-First Schema Validation (`-32003` before `-32602`)**: Both the legacy dispatcher (`validate_against_schema` + `ensure_legacy_schema_properties` exposing `dry_run` and `confirm_destructive`, plus positive-integer/overflow validation for `max_volume_mb` in `mail2rust_split`) and the `guap-mcp` Outlook/Office registry enforce `-32003` policy refusals before `-32602` schema validation.
+- **`RollbackSnapshot` & `guap/rollback`**: Reversible mutating tools emit `RollbackSnapshot` payloads restored by `guap/rollback` (`mail2rust_nk2_edit` via `.bak` for in-place edits or `8 MiB` prior-byte/output cleanup, `mail2rust_outlook_attach_extract` output cleanup, `mail2rust_outlook_attach_strip` via `.msg.bak`/`.pst.bak` or `8 MiB` prior-byte/output cleanup with `no_op` handling, `mail2rust_office_addins_toggle` restoring exact pre-change `LoadBehavior` `DWORD`, plus `mail2rust_convert`/`mail2rust_split`/`mail2rust_merge`/`mail2rust_audit` output cleanup).
 
 #### Available Agent Tools (15 Total: 8 Read-Only + 7 Mutating)
 **Read-Only Tools (`8`)**:

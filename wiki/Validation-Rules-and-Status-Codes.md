@@ -1,6 +1,6 @@
 # Validation Rules & Status Codes (`mail2rust`)
 
-`mail2rust-pst` includes an independent pure-Rust `[MS-PST]` container validator (`PstValidator::validate`), and `mail2rust` enforces deterministic CLI exit codes across automated pipelines.
+`mail2rust-pst` includes an independent pure-Rust `[MS-PST]` container validator (`PstValidator::validate`), `mail2rust-mcp` enforces `-32003` policy gates before pre-execution JSON Schema validation (`validate_against_schema` -> `-32602`, plus positive-integer/overflow validation on `mail2rust_split` `max_volume_mb`), and `mail2rust` enforces deterministic CLI exit codes across automated pipelines.
 
 ---
 

@@ -21,6 +21,7 @@
 - [OAuth2 & App Passwords](OAuth2-and-App-Specific-Passwords)
 - [Alternative Export Pathways](Alternative-Export-Pathways)
 - [JMAP Protocol (RFC 8620/8621)](JMAP-Protocol-Specification)
+- [Model Context Protocol (MCP)](Model-Context-Protocol-MCP)
 - [Migration Best Practices](Migration-Best-Practices-and-Tuning)
 - [Cross-Engine Compatibility](Cross-Engine-Compatibility-and-Checkpoints)
 

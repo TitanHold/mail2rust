@@ -93,7 +93,7 @@ flowchart LR
 - **`mail2rust-cli`**: Unified 22-subcommand binary (`mail2rust`) with two-stage `Ctrl+C` graceful checkpoint shutdown and native GUI dispatching.
 - **`mail2rust-win32`**: Native Windows desktop GUI built on **WinSafe `0.0.29`** (Win32 Common Controls v6, zero GPU/WebView2 overhead).
 - **`mail2rust-iced`**: Cross-platform pure-Rust GUI built on **Iced `0.14`** (`wgpu` + `tiny-skia` software fallback) for Linux, macOS, and Windows (`mail2rust gui --iced`).
-- **`mail2rust-mcp`**: JSON-RPC 2.0 `stdio` Model Context Protocol server (`2024-11-05`) exposing 15 structured email migration, PST validation, Outlook/NK2/Office, search, and forensic tools (`8` read-only + `7` mutating, defaulting to `PolicyMode::ReadOnlyOnly` `-32003`).
+- **`mail2rust-mcp`**: JSON-RPC 2.0 `stdio` Model Context Protocol server (`2024-11-05`) exposing 15 structured email migration, PST validation, Outlook/NK2/Office, search, and forensic tools (`8` read-only + `7` mutating, defaulting to `PolicyMode::ReadOnlyOnly` `-32003` before `-32602` `validate_against_schema` validation), advertising `capabilities.experimental.guapRollback = true`, and handling `guap/rollback` compensating restores.
 
 ---
 

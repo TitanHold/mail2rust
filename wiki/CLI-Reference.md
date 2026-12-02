@@ -158,8 +158,9 @@ mail2rust gui [PATH] [--iced] [--sample]
 
 ### 19. `mcp` — JSON-RPC 2.0 `stdio` MCP Server
 ```bash
-mail2rust mcp [--tools]
+mail2rust mcp [--tools] [--dry-run-only] [--allow-mutating]
 ```
+*(Defaults to `ReadOnlyOnly` `-32003` before `-32602` schema validation; advertises `capabilities.experimental.guapRollback = true`.)*
 
 ### 20. `nk2` — Outlook AutoComplete (`.NK2` / `Stream_Autocomplete_*.dat`)
 ```bash
