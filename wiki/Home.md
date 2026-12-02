@@ -20,7 +20,7 @@ Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a *
 * **[GUI Framework Decision & Comparison](GUI-Framework-Decision-and-Comparison)**: Tradeoffs between WinSafe Win32 and Iced 0.14 for elevated/RDP stability and cross-platform UI parity.
 * **[Security & Stability Considerations](Security-and-Stability)**: `#![forbid(unsafe_code)]` across core/domain crates, archive traversal protection, OAuth2 PKCE loopback handling, and MSVC binary hardening.
 * **[CLI Reference](CLI-Reference)**: Global flags, two-stage `Ctrl+C` handler, and all 22 `mail2rust` subcommands.
-* **[MCP Server Guide](MCP-Server-Guide)**: JSON-RPC 2.0 `stdio` setup (`mcp.json`, Smithery), `-32003`-before-`-32602` schema validation, `guap/rollback` compensating restore, and all 15 MCP tools (`8` RO + `7` Mut; plus **[Model Context Protocol Deep Dive](Model-Context-Protocol-MCP)**).
+* **[MCP Server Guide](MCP-Server-Guide)**: Consolidated JSON-RPC 2.0 `stdio` setup (`mcp.json`, Smithery), `ReadOnlyOnly` (`-32003` before `-32602` schema validation) / `--dry-run-only` / `--allow-mutating` policy gates, `guap/rollback` compensating restore, all 15 MCP tools (`8` read-only + `7` mutating), and end-to-end agent walkthrough.
 * **[Outlook NK2, Attachments & Office Add-Ins](Outlook-NK2-Attachments-and-Office-Addins)**: `.NK2` / `Stream_Autocomplete_*.dat` inspection & policy-gated editing, `outlook attach`/`stats`/`contacts`, and COM/VSTO/XLL Office add-in inspection.
 * **[Reports & Forensic Exports](Reports-and-Forensic-Exports)**: CSV/JSON chain-of-custody manifests, Bates numbering, RFC 6234 Merkle root verification, and air-gapped HTML deliverable indexes.
 * **[Validation Rules & Status Codes](Validation-Rules-and-Status-Codes)**: `[MS-PST]` NDB/LTP structural validator checks (`!BDN`, CRC-32, NBT/BBT roots) and deterministic CLI exit codes.
@@ -37,7 +37,7 @@ Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a *
 ### 2. Modern Protocols & Alternative Pathways
 * **[Alternative Export Pathways](Alternative-Export-Pathways)**: Bypassing IMAP bottlenecks completely via modern APIs (JMAP, Microsoft Graph, Gmail REST), official bulk archives (Google Takeout, Apple Privacy, Yahoo Privacy), and local client caches (`.ost`, `.emlx`).
 * **[JMAP Protocol Specification](JMAP-Protocol-Specification)**: Overview of RFC 8620 (JMAP Core) and RFC 8621 (JMAP Mail) and why JMAP is vastly superior to IMAP for high-volume exports.
-* **[Model Context Protocol (MCP)](Model-Context-Protocol-MCP)**: Tool-by-tool MCP agent walkthrough for `mail2rust-mcp`.
+* **[MCP Server Guide](MCP-Server-Guide)**: Complete 15-tool (`8` read-only + `7` mutating) `mail2rust-mcp` agent reference and walkthrough.
 
 ### 3. Engineering & Client Tuning
 * **[Migration Best Practices and Tuning](Migration-Best-Practices-and-Tuning)**: Algorithmic mitigation strategies, adaptive exponential backoff, concurrency clamping, UID range paging, and non-destructive inspection (`BODY.PEEK[]`).

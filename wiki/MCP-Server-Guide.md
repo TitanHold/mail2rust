@@ -1,9 +1,6 @@
 # MCP Server Guide (`mail2rust-mcp`)
 
-> [!NOTE]
-> For an end-to-end tool walkthrough and agent setup examples, see also **[Model Context Protocol (MCP) Integration Guide](Model-Context-Protocol-MCP)**.
-
-`mail2rust` ships a native, policy-gated JSON-RPC 2.0 `stdio` **Model Context Protocol (MCP)** server (`protocolVersion: "2024-11-05"`), accessible via `mail2rust mcp` or the standalone `mail2rust-mcp` executable. It exposes **15 structured tools (`8` read-only + `7` mutating; exact tool count unchanged)** governed by `guap-mcp` `PolicyMode` and advertises `capabilities.experimental.guapRollback = true` in `initialize`.
+`mail2rust` ships a native, policy-gated JSON-RPC 2.0 `stdio` **Model Context Protocol (MCP)** server (`protocolVersion: "2024-11-05"`), accessible via `mail2rust mcp` or the standalone `mail2rust-mcp` executable. It exposes **15 structured tools (`8` read-only + `7` mutating)** governed by `guap-mcp` `PolicyMode` and advertises `capabilities.experimental.guapRollback = true` in `initialize`, so LLM agents (Claude Desktop, Cursor, Google Antigravity, Windsurf, AutoGPT) can safely inspect, validate, audit, and—when explicitly authorized—convert, split, merge, or edit mailbox datasets.
 
 ---
 
