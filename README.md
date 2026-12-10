@@ -1,9 +1,9 @@
 # `mail2rust` — Universal High-Fidelity Email & Mailbox Migration Suite in Pure Rust
 
-Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/mail2rust/**](https://guap.ca/mail2rust/) • [**Project Wiki**](https://github.com/adpaolucci/mail2rust/wiki)
+Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/mail2rust/**](https://guap.ca/mail2rust/) • [**Project Wiki**](https://github.com/TitanHold/mail2rust/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![CI](https://github.com/adpaolucci/mail2rust/actions/workflows/ci.yml/badge.svg)](https://github.com/adpaolucci/mail2rust/actions/workflows/ci.yml)
+[![CI](https://github.com/TitanHold/mail2rust/actions/workflows/ci.yml/badge.svg)](https://github.com/TitanHold/mail2rust/actions/workflows/ci.yml)
 [![Rust: 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](Cargo.toml)
 [![PST: Zero Outlook](https://img.shields.io/badge/MS--PST-Zero%20Outlook%20Dependency-success.svg)](crates/mail2rust-pst)
 [![RFC Compliant](https://img.shields.io/badge/RFC-5322%20%7C%204155%20%7C%202047%20%7C%206234-emerald.svg)](crates/mail2rust-core)
@@ -65,10 +65,10 @@ Self-contained native executables with **zero external runtime dependencies** (n
 
 | Platform | Target Architecture | Distribution Package | Included Binaries |
 | :--- | :--- | :--- | :--- |
-| **Windows (64-bit)** | `x86_64-pc-windows-msvc` | [**`mail2rust-x86_64-pc-windows-msvc.zip`**](https://github.com/adpaolucci/mail2rust/releases/latest/download/mail2rust-x86_64-pc-windows-msvc.zip) | `mail2rust.exe`, `mail2rust-win32.exe`, `mail2rust-iced.exe`, `mail2rust-mcp.exe` |
-| **Linux (64-bit)** | `x86_64-unknown-linux-gnu` | [**`mail2rust-x86_64-unknown-linux-gnu.tar.gz`**](https://github.com/adpaolucci/mail2rust/releases/latest/download/mail2rust-x86_64-unknown-linux-gnu.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
-| **macOS Apple Silicon** | `aarch64-apple-darwin` (M1/M2/M3/M4) | [**`mail2rust-aarch64-apple-darwin.tar.gz`**](https://github.com/adpaolucci/mail2rust/releases/latest/download/mail2rust-aarch64-apple-darwin.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
-| **macOS Intel** | `x86_64-apple-darwin` | [**`mail2rust-x86_64-apple-darwin.tar.gz`**](https://github.com/adpaolucci/mail2rust/releases/latest/download/mail2rust-x86_64-apple-darwin.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
+| **Windows (64-bit)** | `x86_64-pc-windows-msvc` | [**`mail2rust-x86_64-pc-windows-msvc.zip`**](https://github.com/TitanHold/mail2rust/releases/latest/download/mail2rust-x86_64-pc-windows-msvc.zip) | `mail2rust.exe`, `mail2rust-win32.exe`, `mail2rust-iced.exe`, `mail2rust-mcp.exe` |
+| **Linux (64-bit)** | `x86_64-unknown-linux-gnu` | [**`mail2rust-x86_64-unknown-linux-gnu.tar.gz`**](https://github.com/TitanHold/mail2rust/releases/latest/download/mail2rust-x86_64-unknown-linux-gnu.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
+| **macOS Apple Silicon** | `aarch64-apple-darwin` (M1/M2/M3/M4) | [**`mail2rust-aarch64-apple-darwin.tar.gz`**](https://github.com/TitanHold/mail2rust/releases/latest/download/mail2rust-aarch64-apple-darwin.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
+| **macOS Intel** | `x86_64-apple-darwin` | [**`mail2rust-x86_64-apple-darwin.tar.gz`**](https://github.com/TitanHold/mail2rust/releases/latest/download/mail2rust-x86_64-apple-darwin.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
 
 > Ready-to-submit **WinGet** and **Homebrew** manifests are stored under [`packaging/`](packaging/), and dependency advisories/licenses are audited with `cargo-deny` ([`deny.toml`](deny.toml)).
 
@@ -594,4 +594,4 @@ Or use the standalone `mail2rust-mcp` binary package configured in [`smithery.ya
 
 Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 
-Explore the full [**Project Wiki**](https://github.com/adpaolucci/mail2rust/wiki) ([Outlook NK2, Attachments & Office Add-Ins](https://github.com/adpaolucci/mail2rust/wiki/Outlook-NK2-Attachments-and-Office-Addins), [CLI Reference](https://github.com/adpaolucci/mail2rust/wiki/CLI-Reference), [MCP Server Guide](https://github.com/adpaolucci/mail2rust/wiki/MCP-Server-Guide)).
+Explore the full [**Project Wiki**](https://github.com/TitanHold/mail2rust/wiki) ([Outlook NK2, Attachments & Office Add-Ins](https://github.com/TitanHold/mail2rust/wiki/Outlook-NK2-Attachments-and-Office-Addins), [CLI Reference](https://github.com/TitanHold/mail2rust/wiki/CLI-Reference), [MCP Server Guide](https://github.com/TitanHold/mail2rust/wiki/MCP-Server-Guide)).

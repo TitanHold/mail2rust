@@ -4,5 +4,5 @@ contact_links:
     url: https://guap.ca/mail2rust/
     about: Browse architecture docs, [MS-PST] specs, CLI examples, and MCP setup guides.
   - name: Security Vulnerability Reporting
-    url: https://github.com/adpaolucci/mail2rust/security/advisories/new
+    url: https://github.com/TitanHold/mail2rust/security/advisories/new
     about: Please report security, parser crash, or chain-of-custody issues privately.

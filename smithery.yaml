@@ -3,7 +3,7 @@
 name: mail2rust-mcp
 version: "3.5.0"
 description: "Universal offline email migration, forensic auditing, and MS-PST binary engine in 100% pure Rust (zero Outlook/MAPI dependencies)"
-repository: "https://github.com/adpaolucci/mail2rust"
+repository: "https://github.com/TitanHold/mail2rust"
 license: "Apache-2.0"
 
 entrypoint:

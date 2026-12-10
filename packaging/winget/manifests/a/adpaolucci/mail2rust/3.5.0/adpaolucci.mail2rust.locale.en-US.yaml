@@ -5,11 +5,11 @@ PackageVersion: 3.5.0
 PackageLocale: en-US
 Publisher: adpaolucci
 PublisherUrl: https://github.com/adpaolucci
-PublisherSupportUrl: https://github.com/adpaolucci/mail2rust/issues
+PublisherSupportUrl: https://github.com/TitanHold/mail2rust/issues
 PackageName: Mail2Rust
 PackageUrl: https://guap.ca/mail2rust/
 License: Apache-2.0
-LicenseUrl: https://github.com/adpaolucci/mail2rust/blob/main/LICENSE
+LicenseUrl: https://github.com/TitanHold/mail2rust/blob/main/LICENSE
 Copyright: Copyright (c) 2026 adpaolucci
 ShortDescription: 100% pure-Rust native Win32 (WinSafe) and Iced email migration studio, [MS-PST] container engine, CLI, and MCP server.
 Description: >-
@@ -29,7 +29,7 @@ Tags:
   - cli
   - gui
   - mcp
-ReleaseNotesUrl: https://github.com/adpaolucci/mail2rust/releases/tag/v3.5.0
+ReleaseNotesUrl: https://github.com/TitanHold/mail2rust/releases/tag/v3.5.0
 Documentations:
   - DocumentLabel: Project Hub & Documentation
     DocumentUrl: https://guap.ca/mail2rust/

@@ -34,7 +34,7 @@
 ---
 
 ### Project Links
-- [Main Repository](https://github.com/adpaolucci/mail2rust)
+- [Main Repository](https://github.com/TitanHold/mail2rust)
 - [Project Hub (`guap.ca`)](https://guap.ca/mail2rust/)
-- [Releases & Checksums](https://github.com/adpaolucci/mail2rust/releases)
-- [Security Advisories](https://github.com/adpaolucci/mail2rust/security)
+- [Releases & Checksums](https://github.com/TitanHold/mail2rust/releases)
+- [Security Advisories](https://github.com/TitanHold/mail2rust/security)

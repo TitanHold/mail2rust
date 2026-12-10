@@ -2,7 +2,7 @@
   "name": "Mail2Rust Studio Desktop",
   "version": "3.5.0",
   "description": "Universal offline email and mailbox migration suite in pure Rust with zero-Outlook PST generation, forensic eDiscovery, dual Win32/Iced desktop GUIs, and stdio MCP server.",
-  "repository": "https://github.com/adpaolucci/mail2rust",
+  "repository": "https://github.com/TitanHold/mail2rust",
   "homepage": "https://guap.ca/mail2rust/",
   "license": "Apache-2.0",
   "binaries": [

@@ -70,7 +70,7 @@ mail2rust mcp --tools
 ```
 
 ### Smithery.ai Registry Manifest (`smithery.yaml`)
-`mail2rust` includes a root-level [`smithery.yaml`](https://github.com/adpaolucci/mail2rust/blob/main/smithery.yaml) declaring the standalone `mail2rust-mcp` `stdio` entrypoint (`crates/mail2rust-mcp`).
+`mail2rust` includes a root-level [`smithery.yaml`](https://github.com/TitanHold/mail2rust/blob/main/smithery.yaml) declaring the standalone `mail2rust-mcp` `stdio` entrypoint (`crates/mail2rust-mcp`).
 
 ---
 
