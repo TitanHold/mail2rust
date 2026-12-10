@@ -14,7 +14,7 @@
 
 - **ZIP / Archive Traversal Guards**: `ArchiveReader` and `OlmReader` strip `.` and `..` path traversal segments and sanitize filenames before creating output paths.
 - **OLE2 (`[MS-CFB]`) Cycle Bounds**: `MsgReader` enforces bounded sector traversal so malformed `.msg` files cannot trigger infinite loops or OOM panics.
-- **Mutational Fuzzing**: Core MIME, MBOX, EMLX, MSG, OLM, and PST parsers are tested against 70,000+ mutational fuzz inputs without panicking.
+- **Seeded Mutation Tests**: Core MIME, MBOX, EMLX, MSG, OLM, and PST parsers run against 70,000+ inputs mutated by a seeded PRNG (`FuzzRng`) without panicking. This is deterministic mutation testing inside `cargo test`, not coverage-guided fuzzing (there is no cargo-fuzz or libFuzzer target yet).
 - **CSV Formula Neutralization**: Forensic CSV manifests neutralize leading `=`, `+`, `-`, `@`, `\t`, and `\r` characters to prevent spreadsheet formula execution.
 
 ---
