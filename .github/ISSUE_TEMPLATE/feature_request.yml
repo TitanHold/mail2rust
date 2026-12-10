@@ -2,6 +2,7 @@ name: Feature Request
 description: Suggest a new mailbox format parser, [MS-PST]/IMAP/JMAP feature, UI enhancement, or MCP tool
 title: "[Feature]: "
 labels: ["enhancement"]
+assignees: ["adpaolucci"]
 body:
   - type: textarea
     id: summary
