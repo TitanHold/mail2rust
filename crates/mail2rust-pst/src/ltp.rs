@@ -344,7 +344,7 @@ impl ParsedPropertyContext {
         Some(Self { properties })
     }
 
-    #[allow(clippy::chunks_exact_to_as_chunks)]
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     pub fn get_string_w(&self, tag: u32) -> Option<String> {
         let bytes = self.properties.get(&tag)?;
         if bytes.len() < 2 {
@@ -613,7 +613,7 @@ impl TableContextRow {
         }
     }
 
-    #[allow(clippy::chunks_exact_to_as_chunks)]
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     pub fn get_string_w(&self, tag: u32) -> Option<String> {
         let bytes = self.properties.get(&tag)?;
         if bytes.len() < 2 {
