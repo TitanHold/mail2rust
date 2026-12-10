@@ -133,7 +133,7 @@ mail2rust/
 ### Build Release Binaries
 ```bash
 # Clone the repository
-git clone https://github.com/adpaolucci/mail2rust.git
+git clone https://github.com/TitanHold/mail2rust.git
 cd mail2rust
 
 # Build optimized release binaries (CLI, Dual GUIs, and MCP server)
