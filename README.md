@@ -12,7 +12,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 [![MCP: stdio JSON-RPC](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0%20(15%20Tools)-purple.svg)](crates/mail2rust-mcp)
 
 > [!WARNING]
-> **Status: Active Development — Not Ready for Public Use** — `mail2rust` is currently under active development; APIs, CLI flags, and packaging formats are subject to change and are not yet ready for production or public use.
+> **Status: Alpha — Active Development, Not Ready for Public Use** — `mail2rust` is currently under active development; APIs, CLI flags, and packaging formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
 **`mail2rust`** is an ultra-fast, memory-safe, multi-platform email and mailbox conversion suite written in **100% pure Rust**. It converts between **MBOX**, **Maildir / Maildir++**, **Outlook PST**, **Outlook MSG**, **Apple Mail EMLX**, **Outlook for Mac OLM**, **Thunderbird MSF/SBD**, **MH / Sylpheed / Claws Mail**, **MMDF**, **Emacs Babyl**, and **EML hierarchies** with zero data loss, bit-exact MIME fidelity, conversation thread preservation, and cryptographic chain-of-custody tracking.
 
