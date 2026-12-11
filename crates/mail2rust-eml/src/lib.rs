@@ -366,6 +366,22 @@ mod tests {
     }
 
     #[test]
+    fn test_eml_generate_filename_emoji_across_byte_60_issue_3() {
+        // Issue #3 (mail2rust 3.2.0): "end byte index 60 is not a char boundary; it is inside '📫'
+        // (bytes 59..63 of string)". The subject below puts 📫 on bytes 59..63, the exact case that
+        // panicked when the subject was cut at byte 60. The name is now cut at 50 characters.
+        let subject = format!("{}📫 Google Vault mailbox export", "A".repeat(59));
+        assert!(!subject.is_char_boundary(60));
+        let dir = tempdir().unwrap();
+        let mut exporter = EmlExporter::new(dir.path(), EmlLayout::Flat).with_naming(EmlNaming::Subject);
+        let msg = make_test_msg(&subject, &["Inbox"]);
+        let path = exporter.export_message(&msg).unwrap();
+        assert!(path.exists());
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with(".eml"), "{name}");
+    }
+
+    #[test]
     fn test_eml_export_with_html_index_and_manifest() {
         let dir = tempdir().unwrap();
         let manifest_path = dir.path().join("test_manifest.csv");
