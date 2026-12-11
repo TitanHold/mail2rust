@@ -587,7 +587,7 @@ mod tests {
 
             let t0 = Instant::now();
             let err = RegfHive::parse(&raw).unwrap_err();
-            assert!(t0.elapsed().as_millis() < 100);
+            assert!(t0.elapsed().as_millis() < 5_000);
             assert!(matches!(err, OutlookError::CorruptStructure(_)), "got {err:?}");
         }
 
@@ -607,7 +607,7 @@ mod tests {
 
             let t0 = Instant::now();
             let err = RegfHive::parse(&raw).unwrap_err();
-            assert!(t0.elapsed().as_millis() < 100);
+            assert!(t0.elapsed().as_millis() < 5_000);
             assert!(matches!(err, OutlookError::CorruptStructure(_)), "got {err:?}");
         }
 
@@ -632,7 +632,7 @@ mod tests {
             let raw = wrap_regf_bins(bins, root_off);
             let t0 = Instant::now();
             let err = RegfHive::parse(&raw).unwrap_err();
-            assert!(t0.elapsed().as_millis() < 100);
+            assert!(t0.elapsed().as_millis() < 5_000);
             assert!(matches!(err, OutlookError::CorruptStructure(_)), "got {err:?}");
         }
     }

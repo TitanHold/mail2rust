@@ -20,10 +20,10 @@ Installed portable command aliases: `mail2rust`, `mail2rust-win32`, `mail2rust-i
 
 ## 2. Homebrew (`macOS` & `Linux`)
 
-Copy `packaging/homebrew/mail2rust.rb` into `Formula/mail2rust.rb` of a tap repository (e.g., `adpaolucci/homebrew-tap`):
+Copy `packaging/homebrew/mail2rust.rb` into `Formula/mail2rust.rb` of a tap repository (e.g., `TitanHold/homebrew-tap`):
 
 ```bash
-brew install adpaolucci/tap/mail2rust
+brew install TitanHold/tap/mail2rust
 # Or test locally directly from file:
 brew install --formula ./packaging/homebrew/mail2rust.rb
 brew test mail2rust
