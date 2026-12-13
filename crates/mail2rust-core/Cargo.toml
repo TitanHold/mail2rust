@@ -29,3 +29,6 @@ zip.workspace = true
 tempfile.workspace = true
 mail2rust-pst = { path = "../mail2rust-pst" }
 mail2rust-filter = { path = "../mail2rust-filter" }
+
+[lints]
+workspace = true

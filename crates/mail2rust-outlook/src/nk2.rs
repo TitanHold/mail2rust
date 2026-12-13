@@ -468,7 +468,7 @@ impl Nk2Archive {
         added
     }
 
-    /// Saves atomically: writes `.tmp`, re-parses to verify integrity, optionally copies `.bak`, and renames.
+    /// Saves atomically: writes unique temp file, syncs, optionally copies `<path>.bak`, and renames.
     pub fn save_atomic(&self, dest: &Path, create_backup: bool) -> OutlookResult<()> {
         let bytes = self.serialize();
         // Verify round-trip parse before touching destination
@@ -479,28 +479,14 @@ impl Nk2Archive {
             ));
         }
 
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-
-        let mut tmp_os = dest.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        fs::write(&tmp_path, &bytes)?;
-
         if create_backup && dest.exists() {
             let mut bak_os = dest.as_os_str().to_os_string();
             bak_os.push(".bak");
             let bak_path = PathBuf::from(bak_os);
-            fs::copy(dest, bak_path)?;
+            crate::copy_file_atomic(dest, &bak_path)?;
         }
 
-        if dest.exists() {
-            fs::remove_file(dest)?;
-        }
-        fs::rename(&tmp_path, dest)?;
+        crate::write_file_atomic(dest, &bytes)?;
         Ok(())
     }
 }
@@ -1075,7 +1061,7 @@ impl ActionCommand for Nk2EditCommand {
                         bak_path.display()
                     )));
                 }
-                fs::copy(bak_path, dest_path)
+                crate::copy_file_atomic(bak_path, dest_path)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring NK2 backup: {e}")))?;
                 fs::remove_file(bak_path)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing NK2 backup: {e}")))?;
@@ -1090,7 +1076,7 @@ impl ActionCommand for Nk2EditCommand {
                 })?;
             let prev_bytes = crate::decode_hex(prev_hex)?;
             if !dry_run {
-                fs::write(dest_path, &prev_bytes)
+                crate::write_file_atomic(dest_path, &prev_bytes)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring NK2 destination: {e}")))?;
             }
         } else if !dry_run {

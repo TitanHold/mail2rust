@@ -114,30 +114,34 @@ impl MsgReader {
         let mut difat_sect = u32::from_le_bytes(raw[0x44..0x48].try_into().ok()?);
         let num_difat_sects = u32::from_le_bytes(raw[0x48..0x4C].try_into().ok()?) as usize;
 
-        let mut fat_sects = Vec::new();
+        let max_sectors = raw.len() / sector_size;
+        let fat_target = num_fat_sects.min(max_sectors);
+        let mut fat_sects = Vec::with_capacity(fat_target);
+        let mut fat_seen = HashSet::new();
         for i in 0..109 {
             let s = u32::from_le_bytes(raw[0x4C + i * 4..0x50 + i * 4].try_into().ok()?);
-            if s != FREESECT && s != ENDOFCHAIN && fat_sects.len() < num_fat_sects {
+            if s != FREESECT && s != ENDOFCHAIN && fat_sects.len() < fat_target && fat_seen.insert(s) {
                 fat_sects.push(s);
             }
         }
         let entries_per_difat = (sector_size / 4).saturating_sub(1);
         let mut difat_seen = HashSet::new();
-        for _ in 0..num_difat_sects {
-            if difat_sect >= DIFSECT || !difat_seen.insert(difat_sect) {
+        for _ in 0..num_difat_sects.min(max_sectors) {
+            if fat_sects.len() >= fat_target || difat_sect >= DIFSECT || !difat_seen.insert(difat_sect) {
                 break;
             }
             let sec = cfb_sector(raw, difat_sect, sector_size)?;
             for i in 0..entries_per_difat {
                 let s = u32::from_le_bytes(sec[i * 4..i * 4 + 4].try_into().ok()?);
-                if s != FREESECT && s != ENDOFCHAIN && fat_sects.len() < num_fat_sects {
+                if s != FREESECT && s != ENDOFCHAIN && fat_sects.len() < fat_target && fat_seen.insert(s) {
                     fat_sects.push(s);
                 }
             }
             difat_sect = u32::from_le_bytes(sec[entries_per_difat * 4..entries_per_difat * 4 + 4].try_into().ok()?);
         }
 
-        let mut fat = Vec::with_capacity(fat_sects.len() * (sector_size / 4));
+        let fat_cap = fat_sects.len().checked_mul(sector_size / 4)?;
+        let mut fat = Vec::with_capacity(fat_cap);
         for &fs in &fat_sects {
             let sec = cfb_sector(raw, fs, sector_size)?;
             for chunk in sec.as_chunks::<4>().0 {
@@ -185,41 +189,45 @@ impl MsgReader {
         }
 
         let mini_stream = if entries[0].start < DIFSECT && entries[0].size > 0 {
-            cfb_fat_chain(raw, &fat, entries[0].start, sector_size, Some(entries[0].size as usize)).unwrap_or_default()
+            let mini_len = usize::try_from(entries[0].size).ok()?;
+            cfb_fat_chain(raw, &fat, entries[0].start, sector_size, Some(mini_len)).unwrap_or_default()
         } else {
             Vec::new()
         };
         let mut minifat = Vec::new();
         if minifat_start < DIFSECT
             && num_minifat_sects > 0
-            && let Some(mf) = cfb_fat_chain(
-                raw,
-                &fat,
-                minifat_start,
-                sector_size,
-                Some(num_minifat_sects * sector_size),
-            )
+            && let Some(minifat_limit) = num_minifat_sects.min(max_sectors).checked_mul(sector_size)
+            && let Some(mf) = cfb_fat_chain(raw, &fat, minifat_start, sector_size, Some(minifat_limit))
         {
             for c in mf.as_chunks::<4>().0 {
                 minifat.push(u32::from_le_bytes(*c));
             }
         }
 
-        let read_entry = |e: &Entry| -> Vec<u8> {
+        let max_decoded_bytes = raw.len().saturating_mul(4).max(64 * 1024 * 1024);
+        let mut decoded_bytes = 0usize;
+        let read_entry = |e: &Entry, total_bytes: &mut usize| -> Option<Vec<u8>> {
             if e.size == 0 || e.start >= DIFSECT {
-                return Vec::new();
+                return Some(Vec::new());
             }
-            if e.size < mini_cutoff && !mini_stream.is_empty() && !minifat.is_empty() {
-                cfb_minifat_chain(&mini_stream, &minifat, e.start, mini_sector_size, e.size as usize)
+            let size = usize::try_from(e.size).ok()?;
+            let data = if e.size < mini_cutoff && !mini_stream.is_empty() && !minifat.is_empty() {
+                cfb_minifat_chain(&mini_stream, &minifat, e.start, mini_sector_size, size)
             } else {
-                cfb_fat_chain(raw, &fat, e.start, sector_size, Some(e.size as usize)).unwrap_or_default()
+                cfb_fat_chain(raw, &fat, e.start, sector_size, Some(size)).unwrap_or_default()
+            };
+            *total_bytes = total_bytes.saturating_add(data.len());
+            if *total_bytes > max_decoded_bytes {
+                return None;
             }
+            Some(data)
         };
 
-        let collect_children = |parent_child: u32| -> Vec<usize> {
+        let mut visited_sids = HashSet::new();
+        let collect_children = |parent_child: u32, seen: &mut HashSet<u32>| -> Vec<usize> {
             let mut res = Vec::new();
             let mut stack = vec![parent_child];
-            let mut seen = HashSet::new();
             while let Some(sid) = stack.pop() {
                 if sid == NOSTREAM || (sid as usize) >= entries.len() || !seen.insert(sid) {
                     continue;
@@ -240,16 +248,16 @@ impl MsgReader {
         let mut recips = Vec::new();
         let mut attaches = Vec::new();
 
-        for idx in collect_children(entries[0].child) {
+        for idx in collect_children(entries[0].child, &mut visited_sids) {
             let e = &entries[idx];
             if e.obj_type == 2 {
-                root_streams.insert(e.name.clone(), read_entry(e));
+                root_streams.insert(e.name.clone(), read_entry(e, &mut decoded_bytes)?);
             } else if e.obj_type == 1 {
                 let mut sub_streams = BTreeMap::new();
-                for cidx in collect_children(e.child) {
+                for cidx in collect_children(e.child, &mut visited_sids) {
                     let ce = &entries[cidx];
                     if ce.obj_type == 2 {
-                        sub_streams.insert(ce.name.clone(), read_entry(ce));
+                        sub_streams.insert(ce.name.clone(), read_entry(ce, &mut decoded_bytes)?);
                     }
                 }
                 if e.name.starts_with("__recip_version1.0_") {
@@ -524,4 +532,119 @@ fn cfb_filetime(ft: u64) -> Option<DateTime<Utc>> {
     let secs = i64::try_from(ticks / 10_000_000).ok()?;
     let nsecs = ((ticks % 10_000_000) * 100) as u32;
     Utc.timestamp_opt(secs, nsecs).single()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_cfb_msg(payload_sectors: usize) -> Vec<u8> {
+        let mut sectors: Vec<Vec<u8>> = Vec::new();
+        let mut fat: Vec<u32> = Vec::new();
+
+        // Stream payload at sectors 0..payload_sectors
+        for i in 0..payload_sectors {
+            let mut s = vec![0x41u8; 512];
+            if i == 0 {
+                let subj = "Adversarial CFB"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>();
+                s[..subj.len()].copy_from_slice(&subj);
+            }
+            sectors.push(s);
+            fat.push(if i + 1 < payload_sectors {
+                (i + 1) as u32
+            } else {
+                ENDOFCHAIN
+            });
+        }
+
+        // Directory sector: Root Entry (sid 0) + __substg1.0_0037001F (sid 1)
+        let dir_sect = sectors.len() as u32;
+        let mut dir = vec![0u8; 512];
+        let write_entry = |buf: &mut [u8], sid: usize, name: &str, obj_type: u8, child: u32, start: u32, size: u32| {
+            let base = sid * 128;
+            let mut utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            utf16.extend_from_slice(&[0, 0]);
+            let copy_len = utf16.len().min(64);
+            buf[base..base + copy_len].copy_from_slice(&utf16[..copy_len]);
+            buf[base + 0x40..base + 0x42].copy_from_slice(&(copy_len as u16).to_le_bytes());
+            buf[base + 0x42] = obj_type;
+            buf[base + 0x43] = 1;
+            buf[base + 0x44..base + 0x48].copy_from_slice(&NOSTREAM.to_le_bytes());
+            buf[base + 0x48..base + 0x4C].copy_from_slice(&NOSTREAM.to_le_bytes());
+            buf[base + 0x4C..base + 0x50].copy_from_slice(&child.to_le_bytes());
+            buf[base + 0x74..base + 0x78].copy_from_slice(&start.to_le_bytes());
+            buf[base + 0x78..base + 0x7C].copy_from_slice(&size.to_le_bytes());
+        };
+        write_entry(&mut dir, 0, "Root Entry", 5, 1, ENDOFCHAIN, 0);
+        write_entry(
+            &mut dir,
+            1,
+            "__substg1.0_0037001F",
+            2,
+            NOSTREAM,
+            0,
+            (payload_sectors * 512) as u32,
+        );
+        sectors.push(dir);
+        fat.push(ENDOFCHAIN);
+
+        // FAT sector
+        let fat_sect = sectors.len() as u32;
+        fat.push(0xFFFF_FFFD); // FATSECT
+        while !fat.len().is_multiple_of(128) {
+            fat.push(FREESECT);
+        }
+        let mut fat_bytes = vec![0u8; 512];
+        for (i, &v) in fat.iter().take(128).enumerate() {
+            fat_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        sectors.push(fat_bytes);
+
+        let mut out = vec![0u8; 512 + sectors.len() * 512];
+        out[0..8].copy_from_slice(&MsgReader::CFB_MAGIC);
+        out[0x1A..0x1C].copy_from_slice(&3u16.to_le_bytes());
+        out[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes());
+        out[0x20..0x22].copy_from_slice(&6u16.to_le_bytes());
+        out[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes());
+        out[0x30..0x34].copy_from_slice(&dir_sect.to_le_bytes());
+        out[0x38..0x3C].copy_from_slice(&4096u32.to_le_bytes());
+        out[0x3C..0x40].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        out[0x44..0x48].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        for i in 0..109 {
+            let val = if i == 0 { fat_sect } else { FREESECT };
+            out[0x4C + i * 4..0x50 + i * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for (i, s) in sectors.iter().enumerate() {
+            out[512 + i * 512..512 + (i + 1) * 512].copy_from_slice(s);
+        }
+        out
+    }
+
+    #[test]
+    fn test_msg_rejects_fat_amplification_and_huge_minifat_without_oom() {
+        let mut raw = build_minimal_cfb_msg(1);
+        // Duplicate FAT sector across all 109 header DIFAT entries and claim huge num_fat_sects / num_minifat_sects / num_difat_sects
+        let fat_sect = u32::from_le_bytes(raw[0x4C..0x50].try_into().unwrap());
+        raw[0x2C..0x30].copy_from_slice(&u32::MAX.to_le_bytes());
+        raw[0x3C..0x40].copy_from_slice(&0u32.to_le_bytes());
+        raw[0x40..0x44].copy_from_slice(&u32::MAX.to_le_bytes());
+        raw[0x48..0x4C].copy_from_slice(&u32::MAX.to_le_bytes());
+        for i in 0..109 {
+            raw[0x4C + i * 4..0x50 + i * 4].copy_from_slice(&fat_sect.to_le_bytes());
+        }
+        let msg = MsgReader::parse(&raw, vec!["Inbox".into()]).expect("must parse safely without OOM or panic");
+        assert_eq!(msg.source_format, "MSG");
+
+        // Spoof directory entry size to u64::MAX on v4 header -> must not panic or OOM
+        let mut v4_raw = build_minimal_cfb_msg(1);
+        v4_raw[0x1A..0x1C].copy_from_slice(&4u16.to_le_bytes());
+        let dir_sect = u32::from_le_bytes(v4_raw[0x30..0x34].try_into().unwrap()) as usize;
+        let entry1_size_off = 512 + dir_sect * 512 + 128 + 0x78;
+        v4_raw[entry1_size_off..entry1_size_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let v4_msg = MsgReader::parse(&v4_raw, vec!["Inbox".into()]).expect("v4 oversized entry must not OOM");
+        assert_eq!(v4_msg.source_format, "MSG");
+    }
 }

@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
 
-PackageIdentifier: adpaolucci.mail2rust
+PackageIdentifier: TitanHold.mail2rust
 PackageVersion: 3.5.0
 InstallerType: zip
 NestedInstallerType: portable

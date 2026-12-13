@@ -83,7 +83,8 @@ pub fn parse_oab_bytes(raw: &[u8]) -> OutlookResult<Vec<OabEntry>> {
     let mut cur = 12usize;
     let hdr_props_count = u32::from_le_bytes(raw[cur..cur + 4].try_into().unwrap()) as usize;
     cur += 4;
-    if hdr_props_count > 1024 || cur + hdr_props_count * 8 > raw.len() {
+    let prop_table_end = hdr_props_count.checked_mul(8).and_then(|bytes| cur.checked_add(bytes));
+    if hdr_props_count > 1024 || prop_table_end.is_none_or(|end| end > raw.len()) {
         return Err(OutlookError::CorruptStructure(
             "Invalid OAB OAB_PROP_TABLE property count".to_string(),
         ));
@@ -101,18 +102,26 @@ pub fn parse_oab_bytes(raw: &[u8]) -> OutlookResult<Vec<OabEntry>> {
     let mut entries = Vec::with_capacity(total_recs.min(4096));
 
     for rec_idx in 0..total_recs {
-        if cur + 4 > raw.len() {
+        let Some(rec_hdr_end) = cur.checked_add(4) else {
+            break;
+        };
+        if rec_hdr_end > raw.len() {
             break;
         }
-        let rec_size = u32::from_le_bytes(raw[cur..cur + 4].try_into().unwrap()) as usize;
-        cur += 4;
-        if rec_size < bitmask_bytes || cur + rec_size > raw.len() {
+        let rec_size = u32::from_le_bytes(raw[cur..rec_hdr_end].try_into().unwrap()) as usize;
+        cur = rec_hdr_end;
+        let Some(rec_end) = cur.checked_add(rec_size) else {
+            return Err(OutlookError::CorruptStructure(format!(
+                "Truncated OAB record #{rec_idx}"
+            )));
+        };
+        if rec_size < bitmask_bytes || rec_end > raw.len() {
             return Err(OutlookError::CorruptStructure(format!(
                 "Truncated OAB record #{rec_idx}"
             )));
         }
-        let rec_slice = &raw[cur..cur + rec_size];
-        cur += rec_size;
+        let rec_slice = &raw[cur..rec_end];
+        cur = rec_end;
 
         let presence = &rec_slice[..bitmask_bytes];
         let mut rcur = bitmask_bytes;
@@ -139,7 +148,7 @@ pub fn parse_oab_bytes(raw: &[u8]) -> OutlookResult<Vec<OabEntry>> {
                 }
                 0x0102 => {
                     let len = read_varint(rec_slice, &mut rcur) as usize;
-                    rcur = (rcur + len).min(rec_slice.len());
+                    rcur = rcur.saturating_add(len).min(rec_slice.len());
                     None
                 }
                 _ => None,
@@ -244,11 +253,11 @@ fn read_cstr_utf16_or_utf8(buf: &[u8], cur: &mut usize) -> String {
     let remaining = &buf[*cur..];
     if remaining.len() >= 2 && remaining[1] == 0 && remaining[0] != 0 {
         let mut end = *cur;
-        while end + 1 < buf.len() && (buf[end] != 0 || buf[end + 1] != 0) {
-            end += 2;
+        while end.checked_add(1).is_some_and(|n| n < buf.len()) && (buf[end] != 0 || buf[end + 1] != 0) {
+            end = end.saturating_add(2);
         }
         let s = decode_utf16le(&buf[*cur..end]);
-        *cur = (end + 2).min(buf.len());
+        *cur = end.saturating_add(2).min(buf.len());
         s
     } else {
         read_cstr_cp1252(buf, cur)
@@ -274,4 +283,41 @@ fn read_varint(buf: &[u8], cur: &mut usize) -> u32 {
         *cur += 1;
     }
     val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_oab_rejects_overflowing_rec_size_and_handles_huge_varint() {
+        // 1. Overflowing rec_size = u32::MAX must return CorruptStructure, never panic
+        let mut rec_overflow = vec![0u8; 32];
+        rec_overflow[0..4].copy_from_slice(&OAB_UNCOMPRESSED_V4_MAGIC.to_le_bytes());
+        rec_overflow[8..12].copy_from_slice(&1u32.to_le_bytes()); // ulTotRecs = 1
+        rec_overflow[12..16].copy_from_slice(&1u32.to_le_bytes()); // 1 prop
+        rec_overflow[16..20].copy_from_slice(&PR_DISPLAY_NAME_W.to_le_bytes());
+        rec_overflow[20..24].copy_from_slice(&0u32.to_le_bytes());
+        rec_overflow[24..28].copy_from_slice(&u32::MAX.to_le_bytes()); // rec_size = u32::MAX
+        let err = parse_oab_bytes(&rec_overflow).unwrap_err();
+        assert!(matches!(err, OutlookError::CorruptStructure(_)), "got: {err:?}");
+
+        // 2. PT_BINARY (0x0102) property with overflowing u32::MAX varint length must clamp safely without panic
+        let mut varint_buf = Vec::new();
+        varint_buf.extend_from_slice(&OAB_UNCOMPRESSED_V4_MAGIC.to_le_bytes());
+        varint_buf.extend_from_slice(&1u32.to_le_bytes()); // ulSerial
+        varint_buf.extend_from_slice(&1u32.to_le_bytes()); // ulTotRecs = 1
+        varint_buf.extend_from_slice(&2u32.to_le_bytes()); // 2 props
+        varint_buf.extend_from_slice(&0x3000_0102u32.to_le_bytes()); // binary prop
+        varint_buf.extend_from_slice(&0u32.to_le_bytes());
+        varint_buf.extend_from_slice(&PR_DISPLAY_NAME_W.to_le_bytes());
+        varint_buf.extend_from_slice(&0u32.to_le_bytes());
+
+        // Record: bitmask (both props present: 0xC0) + 5-byte varint encoding u32::MAX (0x84, 0xFF, 0xFF, 0xFF, 0xFF)
+        let rec_body = [0xC0u8, 0x84, 0xFF, 0xFF, 0xFF, 0xFF];
+        varint_buf.extend_from_slice(&(rec_body.len() as u32).to_le_bytes());
+        varint_buf.extend_from_slice(&rec_body);
+        let parsed = parse_oab_bytes(&varint_buf).expect("huge binary varint must not overflow");
+        assert!(parsed.is_empty());
+    }
 }

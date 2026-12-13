@@ -6,14 +6,14 @@ This directory stores ready-to-submit package manager manifests matching publish
 
 ## 1. Windows Package Manager (`winget`)
 
-Validate and submit the YAML manifests in `packaging/winget/manifests/a/adpaolucci/mail2rust/<version>/`:
+Validate and submit the YAML manifests in `packaging/winget/manifests/t/TitanHold/mail2rust/<version>/`:
 
 ```powershell
 # Local validation using winget CLI
-winget validate --manifest .\packaging\winget\manifests\a\adpaolucci\mail2rust\3.5.0
+winget validate --manifest .\packaging\winget\manifests\t\TitanHold\mail2rust\3.5.0
 
 # Or submit an automated PR to microsoft/winget-pkgs using wingetcreate
-wingetcreate submit .\packaging\winget\manifests\a\adpaolucci\mail2rust\3.5.0
+wingetcreate submit .\packaging\winget\manifests\t\TitanHold\mail2rust\3.5.0
 ```
 
 Installed portable command aliases: `mail2rust`, `mail2rust-win32`, `mail2rust-iced`, `mail2rust-mcp`.

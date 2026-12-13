@@ -88,7 +88,7 @@
     {
       "id": "mail2rust_audit",
       "readOnly": true,
-      "summary": "Perform forensic audit on mailbox: compute SHA-256 hashes, Bates stamping, and chain of custody.",
+      "summary": "Perform forensic audit on mailbox: compute SHA-256 hashes, Bates stamping, and chain of custody (read-only; optional CSV export is policy-gated).",
       "target_mode": "dual",
       "is_mutating": false,
       "offline_args": [
