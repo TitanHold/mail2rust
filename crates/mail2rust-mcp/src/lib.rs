@@ -1937,6 +1937,7 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                     "params": Value::Object(verified_params)
                 });
                 let reg = build_outlook_registry(policy);
+                reg.register_issued_snapshot(stored_snapshot);
                 reg.handle_jsonrpc_request(&verified_req)
             }
         }

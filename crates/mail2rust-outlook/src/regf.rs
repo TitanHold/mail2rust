@@ -11,6 +11,8 @@ const HBIN_MAGIC: &[u8; 4] = b"hbin";
 const REGF_MAGIC: &[u8; 4] = b"regf";
 const NIL_OFFSET: u32 = 0xFFFF_FFFF;
 const MAX_TREE_DEPTH: usize = 64;
+const MAX_SINGLE_VALUE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HIVE_DECODED_VALUE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegValue {
@@ -114,7 +116,14 @@ impl RegfHive {
         }
 
         let mut visited_cells = HashSet::new();
-        let root = parse_nk_cell(bins, root_cell_offset, &mut visited_cells, 0)?;
+        let mut remaining_value_bytes = MAX_HIVE_DECODED_VALUE_BYTES;
+        let root = parse_nk_cell(
+            bins,
+            root_cell_offset,
+            &mut visited_cells,
+            &mut remaining_value_bytes,
+            0,
+        )?;
 
         Ok(Self { root, warnings })
     }
@@ -158,7 +167,13 @@ fn read_cell_payload(bins: &[u8], rel_off: u32) -> OutlookResult<&[u8]> {
     Ok(&bins[off + 4..off + size])
 }
 
-fn parse_nk_cell(bins: &[u8], cell_off: u32, visited: &mut HashSet<u32>, depth: usize) -> OutlookResult<RegKeyNode> {
+fn parse_nk_cell(
+    bins: &[u8],
+    cell_off: u32,
+    visited: &mut HashSet<u32>,
+    remaining_value_bytes: &mut usize,
+    depth: usize,
+) -> OutlookResult<RegKeyNode> {
     if depth > MAX_TREE_DEPTH {
         return Err(OutlookError::CorruptStructure(
             "regf key nesting exceeds maximum depth".to_string(),
@@ -199,9 +214,13 @@ fn parse_nk_cell(bins: &[u8], cell_off: u32, visited: &mut HashSet<u32>, depth: 
         && let Ok(vlist_payload) = read_cell_payload(bins, value_list_off)
     {
         let max_vals = (vlist_payload.len() / 4).min(num_values);
+        let mut seen_vk = HashSet::new();
         for i in 0..max_vals {
             let vk_off = u32::from_le_bytes(vlist_payload[i * 4..i * 4 + 4].try_into().unwrap());
-            if let Ok((vname, vval)) = parse_vk_cell(bins, vk_off) {
+            if !seen_vk.insert(vk_off) {
+                continue;
+            }
+            if let Ok((vname, vval)) = parse_vk_cell(bins, vk_off, remaining_value_bytes) {
                 values.insert(vname, vval);
             }
         }
@@ -213,7 +232,7 @@ fn parse_nk_cell(bins: &[u8], cell_off: u32, visited: &mut HashSet<u32>, depth: 
         let mut visited_lists = HashSet::new();
         collect_subkey_offsets(bins, subkey_list_off, &mut child_offsets, &mut visited_lists, 0)?;
         for child_off in child_offsets {
-            let child_node = parse_nk_cell(bins, child_off, visited, depth + 1)?;
+            let child_node = parse_nk_cell(bins, child_off, visited, remaining_value_bytes, depth + 1)?;
             subkeys.insert(child_node.name.clone(), child_node);
         }
     }
@@ -282,7 +301,7 @@ fn collect_subkey_offsets(
     Ok(())
 }
 
-fn parse_vk_cell(bins: &[u8], vk_off: u32) -> OutlookResult<(String, RegValue)> {
+fn parse_vk_cell(bins: &[u8], vk_off: u32, remaining_value_bytes: &mut usize) -> OutlookResult<(String, RegValue)> {
     let payload = read_cell_payload(bins, vk_off)?;
     if payload.len() < 0x14 || &payload[0..2] != b"vk" {
         return Err(OutlookError::CorruptStructure(format!(
@@ -310,16 +329,23 @@ fn parse_vk_cell(bins: &[u8], vk_off: u32) -> OutlookResult<(String, RegValue)> 
     let is_inline = (data_len_raw & 0x8000_0000) != 0;
     let data_len = (data_len_raw & 0x7FFF_FFFF) as usize;
 
-    let data_bytes: Vec<u8> = if data_len == 0 {
+    let data_bytes: Vec<u8> = if data_len == 0 || *remaining_value_bytes == 0 {
         Vec::new()
     } else if is_inline {
-        payload[0x08..0x0C][..data_len.min(4)].to_vec()
+        let take = data_len.min(4).min(*remaining_value_bytes);
+        *remaining_value_bytes -= take;
+        payload[0x08..0x08 + take].to_vec()
     } else if data_off_or_inline != NIL_OFFSET {
         let cell = read_cell_payload(bins, data_off_or_inline)?;
         if cell.len() >= 8 && &cell[0..2] == b"db" {
-            read_db_big_data(bins, cell, data_len)?
+            read_db_big_data(bins, cell, data_len, remaining_value_bytes)?
         } else {
-            cell[..data_len.min(cell.len())].to_vec()
+            let take = data_len
+                .min(cell.len())
+                .min(MAX_SINGLE_VALUE_BYTES)
+                .min(*remaining_value_bytes);
+            *remaining_value_bytes -= take;
+            cell[..take].to_vec()
         }
     } else {
         Vec::new()
@@ -337,18 +363,35 @@ fn parse_vk_cell(bins: &[u8], vk_off: u32) -> OutlookResult<(String, RegValue)> 
     Ok((name, val))
 }
 
-fn read_db_big_data(bins: &[u8], db_payload: &[u8], total_len: usize) -> OutlookResult<Vec<u8>> {
+fn read_db_big_data(
+    bins: &[u8],
+    db_payload: &[u8],
+    total_len: usize,
+    remaining_value_bytes: &mut usize,
+) -> OutlookResult<Vec<u8>> {
     const MAX_DB_SEGMENT_BYTES: usize = 16_344;
     let seg_count = u16::from_le_bytes([db_payload[2], db_payload[3]]) as usize;
     let seg_list_off = u32::from_le_bytes(db_payload[4..8].try_into().unwrap());
     let seg_list = read_cell_payload(bins, seg_list_off)?;
-    let mut out = Vec::with_capacity(total_len.min(16 * 1024 * 1024));
+    let cap = total_len
+        .min(MAX_SINGLE_VALUE_BYTES)
+        .min(bins.len())
+        .min(*remaining_value_bytes);
+    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    let mut seen_segs = HashSet::new();
     for i in 0..seg_count.min(seg_list.len() / 4) {
+        if out.len() >= cap {
+            break;
+        }
         let seg_off = u32::from_le_bytes(seg_list[i * 4..i * 4 + 4].try_into().unwrap());
+        if !seen_segs.insert(seg_off) {
+            continue;
+        }
         let seg = read_cell_payload(bins, seg_off)?;
-        out.extend_from_slice(&seg[..seg.len().min(MAX_DB_SEGMENT_BYTES)]);
+        let take = seg.len().min(MAX_DB_SEGMENT_BYTES).min(cap - out.len());
+        out.extend_from_slice(&seg[..take]);
     }
-    out.truncate(total_len);
+    *remaining_value_bytes = remaining_value_bytes.saturating_sub(out.len());
     Ok(out)
 }
 
@@ -683,5 +726,44 @@ mod tests {
         let val = hive.root.get_value_ci("BigStr").unwrap().as_str().unwrap();
         assert_eq!(val.len(), 17_000);
         assert_eq!(val, expected);
+    }
+
+    #[test]
+    fn regf_db_big_data_aliased_segment_oom_bomb_is_bounded() {
+        let mut bins = vec![0u8; 32];
+        // One 16 KiB segment referenced 2000 times (~32 MiB if unguarded)
+        let seg_off = alloc_regf_cell(&mut bins, &vec![0x41u8; 16_344]);
+        let mut seg_list = Vec::with_capacity(2000 * 4);
+        for _ in 0..2000 {
+            seg_list.extend_from_slice(&seg_off.to_le_bytes());
+        }
+        let seg_list_off = alloc_regf_cell(&mut bins, &seg_list);
+        let mut db = Vec::new();
+        db.extend_from_slice(b"db");
+        db.extend_from_slice(&2000u16.to_le_bytes());
+        db.extend_from_slice(&seg_list_off.to_le_bytes());
+        let db_off = alloc_regf_cell(&mut bins, &db);
+
+        let vname = b"BombVal";
+        let mut vk = vec![0u8; 0x14 + vname.len()];
+        vk[0..2].copy_from_slice(b"vk");
+        vk[0x02..0x04].copy_from_slice(&(vname.len() as u16).to_le_bytes());
+        vk[0x04..0x08].copy_from_slice(&(32_000_000u32).to_le_bytes());
+        vk[0x08..0x0C].copy_from_slice(&db_off.to_le_bytes());
+        vk[0x0C..0x10].copy_from_slice(&3u32.to_le_bytes()); // REG_BINARY
+        vk[0x10..0x12].copy_from_slice(&0x0001u16.to_le_bytes());
+        vk[0x14..].copy_from_slice(vname);
+        let vk_off = alloc_regf_cell(&mut bins, &vk);
+
+        let vlist_off = alloc_regf_cell(&mut bins, &vk_off.to_le_bytes());
+        let root_nk = build_nk_payload("ROOT", 0, NIL_OFFSET, 1, vlist_off);
+        let root_off = alloc_regf_cell(&mut bins, &root_nk);
+        let raw = wrap_regf_bins(bins, root_off);
+
+        let hive = RegfHive::parse(&raw).unwrap();
+        match hive.root.get_value_ci("BombVal").unwrap() {
+            RegValue::Binary(b) => assert_eq!(b.len(), 16_344, "aliased segment must only be read once"),
+            other => panic!("expected Binary, got {other:?}"),
+        }
     }
 }
