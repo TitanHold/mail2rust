@@ -20,7 +20,7 @@ resolver = "2"
 version = "3.5.0"
 edition = "2024"
 rust-version = "1.89"
-authors = ["Andrew Paolucci <andrew@paolucci.ca>", "Mail2Rust Contributors"]
+authors = ["Mail2Rust Contributors"]
 license = "Apache-2.0"
 repository = "https://github.com/TitanHold/mail2rust"
 homepage = "https://guap.ca/mail2rust/"
@@ -89,3 +89,6 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

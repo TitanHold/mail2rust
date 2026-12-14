@@ -78,17 +78,20 @@ impl CfbContainer {
         let num_difat_sects = u32::from_le_bytes(raw[0x48..0x4C].try_into().unwrap()) as usize;
 
         // 1. Collect FAT sector indices from header DIFAT[109] + extended DIFAT chain
-        let mut fat_sects = Vec::with_capacity(num_fat_sects.min(131_072));
+        let max_sectors = raw.len() / sector_size;
+        let fat_target = num_fat_sects.min(max_sectors);
+        let mut fat_sects = Vec::with_capacity(fat_target);
+        let mut fat_seen = HashSet::new();
         for i in 0..109 {
             let s = u32::from_le_bytes(raw[0x4C + i * 4..0x50 + i * 4].try_into().unwrap());
-            if s != FREESECT && s != ENDOFCHAIN && fat_sects.len() < num_fat_sects {
+            if s != FREESECT && s != ENDOFCHAIN && fat_sects.len() < fat_target && fat_seen.insert(s) {
                 fat_sects.push(s);
             }
         }
         let mut difat_visited = HashSet::new();
         let entries_per_difat = (sector_size / 4).saturating_sub(1);
-        for _ in 0..num_difat_sects {
-            if difat_sect >= DIFSECT || !difat_visited.insert(difat_sect) {
+        for _ in 0..num_difat_sects.min(max_sectors) {
+            if fat_sects.len() >= fat_target || difat_sect >= DIFSECT || !difat_visited.insert(difat_sect) {
                 break;
             }
             let Some(sec) = sector_slice(raw, difat_sect, sector_size) else {
@@ -96,7 +99,7 @@ impl CfbContainer {
             };
             for i in 0..entries_per_difat {
                 let s = u32::from_le_bytes(sec[i * 4..i * 4 + 4].try_into().unwrap());
-                if s != FREESECT && s != ENDOFCHAIN && fat_sects.len() < num_fat_sects {
+                if s != FREESECT && s != ENDOFCHAIN && fat_sects.len() < fat_target && fat_seen.insert(s) {
                     fat_sects.push(s);
                 }
             }
@@ -108,7 +111,11 @@ impl CfbContainer {
         }
 
         // 2. Build FAT table
-        let mut fat = Vec::with_capacity(fat_sects.len() * (sector_size / 4));
+        let fat_cap = fat_sects
+            .len()
+            .checked_mul(sector_size / 4)
+            .ok_or_else(|| OutlookError::CorruptStructure("CFB FAT capacity overflow".to_string()))?;
+        let mut fat = Vec::with_capacity(fat_cap);
         for &fs in &fat_sects {
             let Some(sec) = sector_slice(raw, fs, sector_size) else {
                 break;
@@ -158,34 +165,28 @@ impl CfbContainer {
 
         // 4. Read MiniStream & MiniFAT
         let mini_stream = if entries[0].start_sect != ENDOFCHAIN && entries[0].size > 0 {
-            read_fat_chain(
-                raw,
-                &fat,
-                entries[0].start_sect,
-                sector_size,
-                Some(entries[0].size as usize),
-            )
-            .unwrap_or_default()
+            let mini_len = usize::try_from(entries[0].size)
+                .map_err(|_| OutlookError::CorruptStructure("CFB Root Entry size overflow".to_string()))?;
+            read_fat_chain(raw, &fat, entries[0].start_sect, sector_size, Some(mini_len)).unwrap_or_default()
         } else {
             Vec::new()
         };
 
         let mut minifat = Vec::new();
-        if minifat_start_sect != ENDOFCHAIN
-            && num_minifat_sects > 0
-            && let Ok(mf_bytes) = read_fat_chain(
-                raw,
-                &fat,
-                minifat_start_sect,
-                sector_size,
-                Some(num_minifat_sects * sector_size),
-            )
-        {
-            for chunk in mf_bytes.as_chunks::<4>().0 {
-                minifat.push(u32::from_le_bytes(*chunk));
+        if minifat_start_sect != ENDOFCHAIN && num_minifat_sects > 0 {
+            let minifat_limit = num_minifat_sects
+                .min(max_sectors)
+                .checked_mul(sector_size)
+                .ok_or_else(|| OutlookError::CorruptStructure("CFB MiniFAT size overflow".to_string()))?;
+            if let Ok(mf_bytes) = read_fat_chain(raw, &fat, minifat_start_sect, sector_size, Some(minifat_limit)) {
+                for chunk in mf_bytes.as_chunks::<4>().0 {
+                    minifat.push(u32::from_le_bytes(*chunk));
+                }
             }
         }
 
+        let max_decoded_bytes = raw.len().saturating_mul(4).max(64 * 1024 * 1024);
+        let mut decoded_bytes = 0usize;
         let mut visited_sids = HashSet::new();
         let root = build_storage_tree(
             &entries,
@@ -196,8 +197,10 @@ impl CfbContainer {
             &minifat,
             sector_size,
             mini_sector_size,
-            mini_cutoff as u64,
+            u64::from(mini_cutoff),
             &mut visited_sids,
+            &mut decoded_bytes,
+            max_decoded_bytes,
             0,
         )?;
 
@@ -426,6 +429,8 @@ fn build_storage_tree(
     mini_sector_size: usize,
     mini_cutoff: u64,
     visited: &mut HashSet<u32>,
+    decoded_bytes: &mut usize,
+    max_decoded_bytes: usize,
     depth: usize,
 ) -> OutlookResult<CfbStorage> {
     if depth > 64 {
@@ -458,6 +463,8 @@ fn build_storage_tree(
                     mini_sector_size,
                     mini_cutoff,
                     visited,
+                    decoded_bytes,
+                    max_decoded_bytes,
                     depth + 1,
                 )?;
                 storage.children.insert(child.name.clone(), sub);
@@ -465,16 +472,25 @@ fn build_storage_tree(
             2 => {
                 let data = if child.size == 0 || child.start_sect >= DIFSECT {
                     Vec::new()
-                } else if child.size < mini_cutoff && !mini_stream.is_empty() && !minifat.is_empty() {
-                    read_minifat_chain(
-                        mini_stream,
-                        minifat,
-                        child.start_sect,
-                        mini_sector_size,
-                        child.size as usize,
-                    )
                 } else {
-                    read_fat_chain(raw, fat, child.start_sect, sector_size, Some(child.size as usize))?
+                    let size = usize::try_from(child.size).map_err(|_| {
+                        OutlookError::CorruptStructure(format!(
+                            "CFB stream '{}' size exceeds platform limit",
+                            child.name
+                        ))
+                    })?;
+                    let bytes = if child.size < mini_cutoff && !mini_stream.is_empty() && !minifat.is_empty() {
+                        read_minifat_chain(mini_stream, minifat, child.start_sect, mini_sector_size, size)
+                    } else {
+                        read_fat_chain(raw, fat, child.start_sect, sector_size, Some(size))?
+                    };
+                    *decoded_bytes = decoded_bytes.saturating_add(bytes.len());
+                    if *decoded_bytes > max_decoded_bytes {
+                        return Err(OutlookError::CorruptStructure(format!(
+                            "CFB cumulative decoded stream bytes ({decoded_bytes}) exceeds safety budget ({max_decoded_bytes})"
+                        )));
+                    }
+                    bytes
                 };
                 storage.streams.insert(child.name.clone(), data);
             }
@@ -982,4 +998,161 @@ fn push_msg_prop(buf: &mut Vec<u8>, tag: u32, val: u64) {
     buf.extend_from_slice(&tag.to_le_bytes());
     buf.extend_from_slice(&0x0000_0006u32.to_le_bytes()); // PROPATTR_READABLE | WRITABLE
     buf.extend_from_slice(&val.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link_test_bst(nodes: &mut [(u32, u32, u32)], sids: &[u32]) -> u32 {
+        if sids.is_empty() {
+            return NOSTREAM;
+        }
+        let mid = sids.len() / 2;
+        let sid = sids[mid];
+        let left = link_test_bst(nodes, &sids[..mid]);
+        let right = link_test_bst(nodes, &sids[mid + 1..]);
+        nodes[sid as usize].0 = left;
+        nodes[sid as usize].1 = right;
+        sid
+    }
+
+    #[test]
+    fn test_cfb_handles_duplicate_difat_fat_sectors_and_huge_minifat() {
+        let mut raw = crate::fixtures::build_synthetic_msg_cfb();
+        let fat_sect = u32::from_le_bytes(raw[0x4C..0x50].try_into().unwrap());
+
+        // Append an extended DIFAT sector full of duplicate FAT sector pointers
+        let difat_sect = ((raw.len() - 512) / 512) as u32;
+        let mut difat_sec = vec![0u8; 512];
+        for i in 0..127 {
+            difat_sec[i * 4..i * 4 + 4].copy_from_slice(&fat_sect.to_le_bytes());
+        }
+        difat_sec[127 * 4..128 * 4].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        raw.extend_from_slice(&difat_sec);
+
+        // Spoof header DIFAT[109], num_fat_sects, num_difat_sects, and num_minifat_sects
+        raw[0x2C..0x30].copy_from_slice(&u32::MAX.to_le_bytes());
+        raw[0x40..0x44].copy_from_slice(&u32::MAX.to_le_bytes());
+        raw[0x44..0x48].copy_from_slice(&difat_sect.to_le_bytes());
+        raw[0x48..0x4C].copy_from_slice(&u32::MAX.to_le_bytes());
+        for i in 0..109 {
+            raw[0x4C + i * 4..0x50 + i * 4].copy_from_slice(&fat_sect.to_le_bytes());
+        }
+
+        let parsed =
+            CfbContainer::parse(&raw).expect("duplicate DIFAT and huge num_minifat_sects must not fail or OOM");
+        assert!(parsed.root.streams.contains_key("__substg1.0_0037001F"));
+    }
+
+    #[test]
+    fn test_cfb_rejects_aliased_stream_tree_exceeding_budget() {
+        // One 256 KiB stream (512 sectors) aliased by 300 distinct directory entries -> 75 MiB > 64 MiB budget
+        let stream_sectors = 512usize;
+        let stream_size = (stream_sectors * 512) as u32;
+        let num_aliases = 300usize;
+
+        let mut sectors: Vec<Vec<u8>> = Vec::new();
+        let mut fat: Vec<u32> = Vec::new();
+
+        for i in 0..stream_sectors {
+            sectors.push(vec![0x5Au8; 512]);
+            fat.push(if i + 1 < stream_sectors {
+                (i + 1) as u32
+            } else {
+                ENDOFCHAIN
+            });
+        }
+
+        // Build balanced BST over SIDs 1..=num_aliases
+        let mut links = vec![(NOSTREAM, NOSTREAM, NOSTREAM); num_aliases + 1];
+        let alias_sids: Vec<u32> = (1..=num_aliases as u32).collect();
+        let root_child = link_test_bst(&mut links, &alias_sids);
+        links[0].2 = root_child;
+
+        let total_dir_entries = num_aliases + 1;
+        let dir_sectors = total_dir_entries.div_ceil(4);
+        let mut dir_bytes = vec![0u8; dir_sectors * 512];
+        for (sid, &(left, right, child)) in links.iter().enumerate() {
+            let base = sid * 128;
+            let name = if sid == 0 {
+                "Root Entry".to_string()
+            } else {
+                format!("alias_{sid:04}")
+            };
+            let mut utf16 = encode_utf16le_nul(&name);
+            utf16.truncate(64);
+            dir_bytes[base..base + utf16.len()].copy_from_slice(&utf16);
+            dir_bytes[base + 0x40..base + 0x42].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+            dir_bytes[base + 0x42] = if sid == 0 { 5 } else { 2 };
+            dir_bytes[base + 0x43] = 1;
+            dir_bytes[base + 0x44..base + 0x48].copy_from_slice(&left.to_le_bytes());
+            dir_bytes[base + 0x48..base + 0x4C].copy_from_slice(&right.to_le_bytes());
+            dir_bytes[base + 0x4C..base + 0x50].copy_from_slice(&child.to_le_bytes());
+            let (start_sect, sz) = if sid == 0 {
+                (ENDOFCHAIN, 0u32)
+            } else {
+                (0u32, stream_size)
+            };
+            dir_bytes[base + 0x74..base + 0x78].copy_from_slice(&start_sect.to_le_bytes());
+            dir_bytes[base + 0x78..base + 0x7C].copy_from_slice(&sz.to_le_bytes());
+        }
+        let dir_start = sectors.len() as u32;
+        for (i, chunk) in dir_bytes.chunks(512).enumerate() {
+            let sid = sectors.len() as u32;
+            sectors.push(chunk.to_vec());
+            fat.push(if i + 1 < dir_sectors { sid + 1 } else { ENDOFCHAIN });
+        }
+
+        // FAT sectors
+        let mut num_fat_sects = 1usize;
+        loop {
+            let needed = (sectors.len() + num_fat_sects).div_ceil(128).max(1);
+            if needed == num_fat_sects {
+                break;
+            }
+            num_fat_sects = needed;
+        }
+        let mut fat_sect_ids = Vec::with_capacity(num_fat_sects);
+        for _ in 0..num_fat_sects {
+            let sid = sectors.len() as u32;
+            fat_sect_ids.push(sid);
+            fat.push(FATSECT);
+            sectors.push(vec![0u8; 512]);
+        }
+        while !fat.len().is_multiple_of(128) {
+            fat.push(FREESECT);
+        }
+        for (i, &sect_id) in fat_sect_ids.iter().enumerate() {
+            let mut sec = vec![0u8; 512];
+            for j in 0..128 {
+                sec[j * 4..j * 4 + 4].copy_from_slice(&fat[i * 128 + j].to_le_bytes());
+            }
+            sectors[sect_id as usize] = sec;
+        }
+
+        let mut raw = vec![0u8; 512 + sectors.len() * 512];
+        raw[0..8].copy_from_slice(&CFB_MAGIC);
+        raw[0x1A..0x1C].copy_from_slice(&3u16.to_le_bytes());
+        raw[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes());
+        raw[0x20..0x22].copy_from_slice(&6u16.to_le_bytes());
+        raw[0x2C..0x30].copy_from_slice(&(num_fat_sects as u32).to_le_bytes());
+        raw[0x30..0x34].copy_from_slice(&dir_start.to_le_bytes());
+        raw[0x38..0x3C].copy_from_slice(&4096u32.to_le_bytes());
+        raw[0x3C..0x40].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        raw[0x44..0x48].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        for i in 0..109 {
+            let val = fat_sect_ids.get(i).copied().unwrap_or(FREESECT);
+            raw[0x4C + i * 4..0x50 + i * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for (i, sec) in sectors.iter().enumerate() {
+            raw[512 + i * 512..512 + (i + 1) * 512].copy_from_slice(sec);
+        }
+
+        let err = CfbContainer::parse(&raw).unwrap_err();
+        assert!(
+            matches!(err, OutlookError::CorruptStructure(ref msg) if msg.contains("budget")),
+            "expected cumulative decoded budget rejection, got {err:?}"
+        );
+    }
 }

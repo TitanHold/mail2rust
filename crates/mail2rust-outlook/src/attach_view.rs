@@ -282,15 +282,10 @@ pub fn strip_attachments_from_source(
             let raw = fs::read(source)?;
             let (stripped_bytes, removed) = strip_msg_cfb_bytes(&raw, &names)?;
             CfbContainer::parse(&stripped_bytes)?; // validate rewritten CFB
-            let tmp = dest.with_extension("msg.tmp");
-            fs::write(&tmp, &stripped_bytes)?;
             if source == dest && dest.exists() {
-                fs::copy(dest.as_path(), dest.with_extension("msg.bak"))?;
+                crate::write_file_atomic(&dest.with_extension("msg.bak"), &raw)?;
             }
-            if dest.exists() {
-                fs::remove_file(&dest)?;
-            }
-            fs::rename(&tmp, &dest)?;
+            crate::write_file_atomic(&dest, &stripped_bytes)?;
             Ok((dest, removed))
         }
         other => Err(OutlookError::UnsupportedFeature(format!(
@@ -847,7 +842,7 @@ impl ActionCommand for OutlookAttachStripCommand {
                         bak_path.display()
                     )));
                 }
-                fs::copy(bak_path, dest_path)
+                crate::copy_file_atomic(bak_path, dest_path)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring strip backup: {e}")))?;
                 fs::remove_file(bak_path)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing strip backup: {e}")))?;
@@ -862,7 +857,7 @@ impl ActionCommand for OutlookAttachStripCommand {
                 })?;
             let prev_bytes = crate::decode_hex(prev_hex)?;
             if !dry_run {
-                fs::write(dest_path, &prev_bytes)
+                crate::write_file_atomic(dest_path, &prev_bytes)
                     .map_err(|e| McpToolError::ExecutionFailed(format!("failed restoring destination: {e}")))?;
             }
         } else if !dry_run {

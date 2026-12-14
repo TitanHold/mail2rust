@@ -333,15 +333,10 @@ pub fn strip_pst_to_file(
         msg.attachments = kept;
     }
 
-    if let Some(parent) = dest_path.parent()
-        && !parent.as_os_str().is_empty()
+    let (tmp_path, out_file) = crate::create_atomic_temp_file(dest_path)?;
+    let mut guard = crate::TempFileGuard::new(tmp_path.clone());
     {
-        fs::create_dir_all(parent)?;
-    }
-
-    let tmp_path = dest_path.with_extension("pst.tmp");
-    {
-        let out_file = File::create(&tmp_path)?;
+        let sync_handle = out_file.try_clone()?;
         let mut writer = PstWriter::with_encryption(out_file, encryption, None)
             .map_err(|e| OutlookError::Io(std::io::Error::other(e)))?;
         for msg in &messages {
@@ -363,6 +358,7 @@ pub fn strip_pst_to_file(
         writer
             .finalize()
             .map_err(|e| OutlookError::Io(std::io::Error::other(e)))?;
+        sync_handle.sync_all()?;
     }
 
     // Validate rewritten PST before rename
@@ -370,7 +366,6 @@ pub fn strip_pst_to_file(
         let vf = File::open(&tmp_path)?;
         let report = PstValidator::validate(vf).map_err(|e| OutlookError::CorruptStructure(e.to_string()))?;
         if !report.is_valid {
-            let _ = fs::remove_file(&tmp_path);
             return Err(OutlookError::CorruptStructure(format!(
                 "Stripped PST validation failed: {:?}",
                 report.errors
@@ -380,12 +375,10 @@ pub fn strip_pst_to_file(
 
     if src_path == dest_path && dest_path.exists() {
         let bak_path = dest_path.with_extension("pst.bak");
-        fs::copy(dest_path, bak_path)?;
+        crate::copy_file_atomic(dest_path, &bak_path)?;
     }
-    if dest_path.exists() {
-        fs::remove_file(dest_path)?;
-    }
-    fs::rename(&tmp_path, dest_path)?;
+    let armed_tmp = guard.disarm();
+    crate::replace_file_from_temp(&armed_tmp, dest_path)?;
 
     Ok(stripped_count)
 }

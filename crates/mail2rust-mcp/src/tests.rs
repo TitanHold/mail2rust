@@ -642,9 +642,40 @@ fn test_guap_rollback_policy_matrix_and_legacy_roundtrips() {
         .unwrap()["error"]["code"],
         -32003
     );
+    // Unissued fake_snap must be rejected even with dry_run=true
     assert_eq!(
             handle_jsonrpc_request_with_policy(
-                &json!({ "jsonrpc": "2.0", "id": 502, "method": "guap/rollback", "params": { "snapshot": fake_snap, "dry_run": true } }),
+                &json!({ "jsonrpc": "2.0", "id": 5011, "method": "guap/rollback", "params": { "snapshot": fake_snap, "dry_run": true } }),
+                PolicyMode::DryRunOnly
+            )
+            .unwrap()["error"]["code"],
+            -32003
+        );
+    // Server-issued dry-run preview snapshot succeeds under DryRunOnly with dry_run=true
+    let dry_preview_pst = temp_dir.path().join("dry_preview.pst");
+    let dry_issue_resp = handle_jsonrpc_request_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5012,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2rust_convert",
+                "arguments": {
+                    "source": sample_mbox.to_string_lossy(),
+                    "destination": dry_preview_pst.to_string_lossy(),
+                    "dry_run": true
+                }
+            }
+        }),
+        PolicyMode::DryRunOnly,
+    )
+    .unwrap();
+    let dry_issue_payload: Value =
+        serde_json::from_str(dry_issue_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let dry_issued_snap = dry_issue_payload["rollback_snapshot"].clone();
+    assert_eq!(
+            handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 502, "method": "guap/rollback", "params": { "snapshot": dry_issued_snap, "dry_run": true } }),
                 PolicyMode::DryRunOnly
             )
             .unwrap()["result"]["structuredContent"]["status"],
@@ -1075,4 +1106,375 @@ fn test_convert_rollback_prunes_new_parent_dir_with_colocated_checkpoint() {
         !separate_chk_dir.exists(),
         "newly created checkpoint parent dir must be pruned"
     );
+}
+
+#[test]
+fn test_guap_rollback_rejects_unissued_forged_tampered_dry_on_live_and_replay() {
+    let cargo_manifest = env!("CARGO_MANIFEST_DIR");
+    let workspace_root = Path::new(cargo_manifest)
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let sample_mbox = workspace_root.join("samples/mbox/sample_mailbox.mbox");
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let fx = mail2rust_outlook::fixtures::generate_all_outlook_fixtures(temp_dir.path()).unwrap();
+    let victim_file = temp_dir.path().join("victim.txt");
+    std::fs::write(&victim_file, "DO_NOT_OVERWRITE_OR_DELETE").unwrap();
+
+    // 1. Unissued snapshot_id rejected with -32003 for both legacy and delegated Outlook actions
+    for (action, target) in [
+        ("mail2rust_convert", victim_file.to_string_lossy().into_owned()),
+        ("mail2rust_nk2_edit", victim_file.to_string_lossy().into_owned()),
+    ] {
+        let unissued = json!({
+            "snapshot_id": format!("rb-unissued-{action}"),
+            "action": action,
+            "target": target,
+            "captured_at_utc": "2026-12-13T00:00:00Z",
+            "before_state": {
+                "destination": victim_file.to_string_lossy(),
+                "dest_existed": false
+            },
+            "restore_hint": "forged",
+            "restorable": true
+        });
+        for params in [
+            json!({ "snapshot": unissued, "dry_run": true }),
+            json!({ "snapshot": unissued, "confirm_destructive": true }),
+        ] {
+            let err = handle_jsonrpc_request_with_policy(
+                &json!({ "jsonrpc": "2.0", "id": 700, "method": "guap/rollback", "params": params }),
+                PolicyMode::AllowMutating,
+            )
+            .unwrap();
+            assert_eq!(
+                err["error"]["code"], -32003,
+                "expected -32003 for unissued {action}: {err}"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&victim_file).unwrap(),
+        "DO_NOT_OVERWRITE_OR_DELETE"
+    );
+
+    // 2. Dry-run preview snapshots (legacy & Outlook) work with dry_run=true, rejected on live (!dry_run)
+    let dry_csv = temp_dir.path().join("dry_audit.csv");
+    let dry_audit_resp = handle_jsonrpc_request_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 701,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2rust_audit",
+                "arguments": {
+                    "path": sample_mbox.to_string_lossy(),
+                    "output_csv": dry_csv.to_string_lossy(),
+                    "dry_run": true
+                }
+            }
+        }),
+        PolicyMode::DryRunOnly,
+    )
+    .unwrap();
+    let dry_audit_payload: Value =
+        serde_json::from_str(dry_audit_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let dry_audit_snap = dry_audit_payload["rollback_snapshot"].clone();
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 702,
+                "method": "guap/rollback",
+                "params": { "snapshot": dry_audit_snap, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["error"]["code"],
+        -32003,
+        "legacy dry-run snapshot must be rejected on live rollback"
+    );
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 703,
+                "method": "guap/rollback",
+                "params": { "snapshot": dry_audit_snap, "dry_run": true }
+            }),
+            PolicyMode::DryRunOnly,
+        )
+        .unwrap()["result"]["structuredContent"]["status"],
+        "dry_run",
+        "rejected live attempt must not evict dry-run snapshot"
+    );
+
+    let dry_nk2_resp = handle_jsonrpc_request_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 704,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2rust_nk2_edit",
+                "arguments": {
+                    "path": fx.nk2_path.to_string_lossy(),
+                    "dedup": true,
+                    "dry_run": true
+                }
+            }
+        }),
+        PolicyMode::DryRunOnly,
+    )
+    .unwrap();
+    let dry_nk2_payload: Value =
+        serde_json::from_str(dry_nk2_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let dry_nk2_snap = dry_nk2_payload["rollback_snapshot"].clone();
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 705,
+                "method": "guap/rollback",
+                "params": { "snapshot": dry_nk2_snap, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["error"]["code"],
+        -32003,
+        "Outlook dry-run snapshot must be rejected on live rollback"
+    );
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 706,
+                "method": "guap/rollback",
+                "params": { "snapshot": dry_nk2_snap, "dry_run": true }
+            }),
+            PolicyMode::DryRunOnly,
+        )
+        .unwrap()["result"]["structuredContent"]["status"],
+        "dry_run"
+    );
+
+    // 3. Live-issued legacy snapshot: forged before_state, tampered path, dry->live, and replay rejection
+    let live_pst = temp_dir.path().join("live_auth.pst");
+    let live_conv_resp = handle_jsonrpc_request_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 707,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2rust_convert",
+                "arguments": {
+                    "source": sample_mbox.to_string_lossy(),
+                    "destination": live_pst.to_string_lossy(),
+                    "confirm_destructive": true
+                }
+            }
+        }),
+        PolicyMode::AllowMutating,
+    )
+    .unwrap();
+    let live_conv_payload: Value =
+        serde_json::from_str(live_conv_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let live_conv_snap = live_conv_payload["rollback_snapshot"].clone();
+    assert!(live_pst.is_file());
+
+    // Forged before_state (overwriting dest_existed + previous_dest_hex)
+    let mut forged_before = live_conv_snap.clone();
+    forged_before["before_state"]["dest_existed"] = json!(true);
+    forged_before["before_state"]["previous_dest_hex"] = json!("deadbeef");
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 708,
+                "method": "guap/rollback",
+                "params": { "snapshot": forged_before, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["error"]["code"],
+        -32003
+    );
+
+    // Tampered path in target / before_state.destination -> must not touch victim_file
+    let mut tampered_path = live_conv_snap.clone();
+    tampered_path["target"] = json!(victim_file.to_string_lossy());
+    tampered_path["before_state"]["destination"] = json!(victim_file.to_string_lossy());
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 709,
+                "method": "guap/rollback",
+                "params": { "snapshot": tampered_path, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim_file).unwrap(),
+        "DO_NOT_OVERWRITE_OR_DELETE"
+    );
+
+    // Dry-run preview on live-issued snapshot must succeed without evicting
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 710,
+                "method": "guap/rollback",
+                "params": { "snapshot": live_conv_snap, "dry_run": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["result"]["structuredContent"]["status"],
+        "dry_run"
+    );
+    assert!(live_pst.is_file());
+
+    // Live rollback succeeds and evicts snapshot
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 711,
+                "method": "guap/rollback",
+                "params": { "snapshot": live_conv_snap, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["result"]["structuredContent"]["status"],
+        "rolled_back"
+    );
+    assert!(!live_pst.exists());
+
+    // Replay of already-consumed snapshot must fail with -32003
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 712,
+                "method": "guap/rollback",
+                "params": { "snapshot": live_conv_snap, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["error"]["code"],
+        -32003
+    );
+
+    // 4. Live-issued delegated Outlook snapshot: tampered backup_path, dry->live, and replay rejection
+    let orig_nk2 = std::fs::read(&fx.nk2_path).unwrap();
+    let live_nk2_resp = handle_jsonrpc_request_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 713,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2rust_nk2_edit",
+                "arguments": {
+                    "path": fx.nk2_path.to_string_lossy(),
+                    "add_email": "authcheck@titan.corp",
+                    "confirm_destructive": true
+                }
+            }
+        }),
+        PolicyMode::AllowMutating,
+    )
+    .unwrap();
+    let live_nk2_payload: Value =
+        serde_json::from_str(live_nk2_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let live_nk2_snap = live_nk2_payload["rollback_snapshot"].clone();
+
+    let mut tampered_nk2 = live_nk2_snap.clone();
+    tampered_nk2["before_state"]["destination"] = json!(victim_file.to_string_lossy());
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 714,
+                "method": "guap/rollback",
+                "params": { "snapshot": tampered_nk2, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["error"]["code"],
+        -32003
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim_file).unwrap(),
+        "DO_NOT_OVERWRITE_OR_DELETE"
+    );
+
+    // Dry-run then live then replay rejection on Outlook snapshot
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 715,
+                "method": "guap/rollback",
+                "params": { "snapshot": live_nk2_snap, "dry_run": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["result"]["structuredContent"]["status"],
+        "dry_run"
+    );
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 716,
+                "method": "guap/rollback",
+                "params": { "snapshot": live_nk2_snap, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["result"]["structuredContent"]["status"],
+        "rolled_back"
+    );
+    assert_eq!(std::fs::read(&fx.nk2_path).unwrap(), orig_nk2);
+    assert_eq!(
+        handle_jsonrpc_request_with_policy(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 717,
+                "method": "guap/rollback",
+                "params": { "snapshot": live_nk2_snap, "confirm_destructive": true }
+            }),
+            PolicyMode::AllowMutating,
+        )
+        .unwrap()["error"]["code"],
+        -32003
+    );
+}
+
+#[test]
+fn test_issued_snapshot_registry_bounded_at_1024_entries() {
+    let mut reg = IssuedSnapshotRegistry::default();
+    for i in 0..(MAX_ISSUED_SNAPSHOTS + 10) {
+        let snap = RollbackSnapshot::new("mail2rust_convert", format!("t_{i}.pst"), json!({ "i": i }), "rm", true)
+            .with_snapshot_id(format!("rb-bound-{i}"));
+        reg.record(snap, i % 2 == 0);
+    }
+    assert_eq!(reg.entries.len(), MAX_ISSUED_SNAPSHOTS);
+    assert_eq!(reg.order.len(), MAX_ISSUED_SNAPSHOTS);
+    for i in 0..10 {
+        assert!(
+            reg.get(&format!("rb-bound-{i}")).is_none(),
+            "oldest rb-bound-{i} must be evicted"
+        );
+    }
+    for i in 10..(MAX_ISSUED_SNAPSHOTS + 10) {
+        assert!(
+            reg.get(&format!("rb-bound-{i}")).is_some(),
+            "recent rb-bound-{i} must remain"
+        );
+    }
 }

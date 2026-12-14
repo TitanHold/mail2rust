@@ -83,6 +83,124 @@ fn hex_nibble(b: u8) -> Result<u8, guap_mcp::McpToolError> {
     }
 }
 
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) struct TempFileGuard(Option<std::path::PathBuf>);
+
+impl TempFileGuard {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(crate) fn disarm(&mut self) -> std::path::PathBuf {
+        self.0.take().expect("temp file path already disarmed")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn atomic_sibling_path(dest: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(std::borrow::Cow::Borrowed("file"));
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(".{name}.{pid}.{seq}.{suffix}"))
+}
+
+pub(crate) fn create_atomic_temp_file(dest: &std::path::Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    for _ in 0..32 {
+        let tmp_path = atomic_sibling_path(dest, "tmp");
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted unique atomic temp file attempts",
+    ))
+}
+
+pub(crate) fn replace_file_from_temp(tmp_path: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp_path, dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut swap_path = atomic_sibling_path(dest, "bak");
+            for _ in 0..31 {
+                if !swap_path.exists() {
+                    break;
+                }
+                swap_path = atomic_sibling_path(dest, "bak");
+            }
+            if let Err(e) = std::fs::rename(dest, &swap_path) {
+                let _ = std::fs::remove_file(tmp_path);
+                return Err(e);
+            }
+            match std::fs::rename(tmp_path, dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&swap_path);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = std::fs::rename(&swap_path, dest);
+                    let _ = std::fs::remove_file(tmp_path);
+                    Err(e)
+                }
+            }
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(tmp_path);
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn write_file_atomic(dest: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let (tmp_path, mut file) = create_atomic_temp_file(dest)?;
+    let mut guard = TempFileGuard::new(tmp_path);
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let armed_path = guard.disarm();
+    replace_file_from_temp(&armed_path, dest)
+}
+
+pub(crate) fn copy_file_atomic(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    let mut src_file = std::fs::File::open(src)?;
+    let (tmp_path, mut dst_file) = create_atomic_temp_file(dest)?;
+    let mut guard = TempFileGuard::new(tmp_path);
+    std::io::copy(&mut src_file, &mut dst_file)?;
+    dst_file.sync_all()?;
+    drop(dst_file);
+    let armed_path = guard.disarm();
+    replace_file_from_temp(&armed_path, dest)
+}
+
 /// Registers all Outlook & Office `ActionCommand`s (read-only + mutating) into a `guap_mcp::McpServerRegistry`.
 pub fn register_outlook_mcp_commands(registry: &mut McpServerRegistry) {
     registry.register_action(Arc::new(Nk2InspectCommand));
@@ -1114,5 +1232,42 @@ mod tests {
         }))
         .unwrap();
         assert!(!stripped_copy.exists());
+    }
+
+    #[test]
+    fn write_file_atomic_creates_replaces_and_cleans_temp_on_error() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("nested").join("test.bin");
+
+        // 1. Create new file in nonexistent parent dir
+        crate::write_file_atomic(&target, b"hello-v1").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello-v1");
+        let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .tmp files should remain: {leftovers:?}");
+
+        // 2. Overwrite existing file cleanly without leaving .tmp or .bak files
+        crate::write_file_atomic(&target, b"hello-v2-longer").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello-v2-longer");
+        let entries: Vec<String> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|de| de.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(entries, vec!["test.bin".to_string()]);
+
+        // 3. Attempting atomic write onto an existing directory fails and cleans temp file
+        let err_dir = dir.path().join("existing_dir");
+        std::fs::create_dir_all(&err_dir).unwrap();
+        let err = crate::write_file_atomic(&err_dir, b"should-fail").unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::WouldBlock);
+        let dir_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".existing_dir."))
+            .collect();
+        assert!(dir_tmps.is_empty(), "temp file must be cleaned on error: {dir_tmps:?}");
     }
 }

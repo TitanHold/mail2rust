@@ -1,16 +1,16 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
-PackageIdentifier: adpaolucci.mail2rust
+PackageIdentifier: TitanHold.mail2rust
 PackageVersion: 3.5.0
 PackageLocale: en-US
-Publisher: adpaolucci
+Publisher: TitanHold
 PublisherUrl: https://github.com/TitanHold
 PublisherSupportUrl: https://github.com/TitanHold/mail2rust/issues
 PackageName: Mail2Rust
 PackageUrl: https://guap.ca/mail2rust/
 License: Apache-2.0
 LicenseUrl: https://github.com/TitanHold/mail2rust/blob/main/LICENSE
-Copyright: Copyright (c) 2026 adpaolucci
+Copyright: Copyright (c) 2026 TitanHold
 ShortDescription: 100% pure-Rust native Win32 (WinSafe) and Iced email migration studio, [MS-PST] container engine, CLI, and MCP server.
 Description: >-
   mail2rust is a pure-Rust universal email and mailbox migration suite featuring a clean-room 64-bit Unicode [MS-PST]

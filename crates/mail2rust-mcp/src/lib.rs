@@ -12,14 +12,145 @@ use mail2rust_forensics::{BatesRange, ForensicEngine};
 use mail2rust_mbox::MboxFileExporter;
 use mail2rust_pst::{PstReader, PstValidator, PstWriter};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use tracing::{debug, error, info};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "mail2rust-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_ISSUED_SNAPSHOTS: usize = 1024;
+
+#[derive(Debug, Default)]
+struct IssuedSnapshotRegistry {
+    entries: HashMap<String, (RollbackSnapshot, bool)>,
+    order: VecDeque<String>,
+}
+
+impl IssuedSnapshotRegistry {
+    fn record(&mut self, snapshot: RollbackSnapshot, is_live_issued: bool) {
+        if self.entries.contains_key(&snapshot.snapshot_id) {
+            self.order.retain(|id| id != &snapshot.snapshot_id);
+        }
+        while self.entries.len() >= MAX_ISSUED_SNAPSHOTS {
+            if let Some(oldest_id) = self.order.pop_front() {
+                self.entries.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(snapshot.snapshot_id.clone());
+        self.entries
+            .insert(snapshot.snapshot_id.clone(), (snapshot, is_live_issued));
+    }
+
+    fn get(&self, snapshot_id: &str) -> Option<(RollbackSnapshot, bool)> {
+        self.entries.get(snapshot_id).cloned()
+    }
+
+    fn remove(&mut self, snapshot_id: &str) -> Option<(RollbackSnapshot, bool)> {
+        let removed = self.entries.remove(snapshot_id);
+        if removed.is_some() {
+            self.order.retain(|id| id != snapshot_id);
+        }
+        removed
+    }
+}
+
+static ISSUED_SNAPSHOTS: OnceLock<Mutex<IssuedSnapshotRegistry>> = OnceLock::new();
+
+fn issued_snapshots() -> &'static Mutex<IssuedSnapshotRegistry> {
+    ISSUED_SNAPSHOTS.get_or_init(|| Mutex::new(IssuedSnapshotRegistry::default()))
+}
+
+fn record_issued_snapshot(snapshot: RollbackSnapshot, is_live_issued: bool) {
+    let mut guard = issued_snapshots().lock().unwrap_or_else(|e| e.into_inner());
+    guard.record(snapshot, is_live_issued);
+}
+
+fn record_snapshot_from_payload(payload: &Value, is_live_issued: bool) {
+    if let Some(snap_val) = payload.get("rollback_snapshot")
+        && let Ok(snap) = serde_json::from_value::<RollbackSnapshot>(snap_val.clone())
+    {
+        record_issued_snapshot(snap, is_live_issued);
+    }
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, Value> = map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k.clone(), v);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn snapshots_canonically_equal(client: &RollbackSnapshot, stored: &RollbackSnapshot) -> bool {
+    client.snapshot_id == stored.snapshot_id
+        && client.action == stored.action
+        && client.target == stored.target
+        && client.captured_at_utc == stored.captured_at_utc
+        && client.restore_hint == stored.restore_hint
+        && client.restorable == stored.restorable
+        && canonicalize_json(&client.before_state) == canonicalize_json(&stored.before_state)
+}
+
+fn is_legacy_rollback_action(name: &str) -> bool {
+    matches!(
+        name,
+        "mail2rust_convert" | "mail2rust_audit" | "mail2rust_split" | "mail2rust_merge"
+    )
+}
+
+fn is_outlook_tool(name: &str) -> bool {
+    let reg = build_outlook_registry(PolicyMode::ReadOnlyOnly);
+    reg.list_tools()
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(name)))
+}
+
+fn verify_and_checkout_snapshot(
+    client_snap: &RollbackSnapshot,
+    client_snap_val: &Value,
+    dry_run: bool,
+) -> Result<RollbackSnapshot, JsonRpcError> {
+    let mut guard = issued_snapshots().lock().unwrap_or_else(|e| e.into_inner());
+    let Some((stored, is_live_issued)) = guard.get(&client_snap.snapshot_id) else {
+        return Err(JsonRpcError::policy_denied(format!(
+            "SAFETY REFUSAL: rollback snapshot '{}' was not issued by this server session",
+            client_snap.snapshot_id
+        )));
+    };
+    if !dry_run && !is_live_issued {
+        return Err(JsonRpcError::policy_denied(format!(
+            "SAFETY REFUSAL: dry-run preview snapshot '{}' cannot be used for a live rollback",
+            client_snap.snapshot_id
+        )));
+    }
+    let stored_val = serde_json::to_value(&stored)
+        .map_err(|e| JsonRpcError::internal_error(format!("failed serializing stored snapshot: {e}")))?;
+    if !snapshots_canonically_equal(client_snap, &stored)
+        || canonicalize_json(client_snap_val) != canonicalize_json(&stored_val)
+    {
+        return Err(JsonRpcError::policy_denied(format!(
+            "SAFETY REFUSAL: rollback snapshot '{}' does not match server-issued state",
+            client_snap.snapshot_id
+        )));
+    }
+    if !dry_run {
+        guard.remove(&client_snap.snapshot_id);
+    }
+    Ok(stored)
+}
 
 /// Universal reader helper that supports both PST/OST and other formats
 pub fn read_mailbox_messages(source: &Path) -> Result<Vec<EmailMessage>, Box<dyn std::error::Error>> {
@@ -1592,6 +1723,7 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                         obj.remove("confirm_destructive");
                     }
                     let rollback_snapshot = build_legacy_dry_run_snapshot(tool_name, arguments);
+                    record_issued_snapshot(rollback_snapshot.clone(), false);
                     Ok(json!({
                         "dry_run": true,
                         "tool": tool_name,
@@ -1600,7 +1732,11 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                         "rollback_snapshot": rollback_snapshot
                     }))
                 } else {
-                    call_tool(tool_name, arguments)
+                    let tool_res = call_tool(tool_name, arguments);
+                    if let Ok(ref val) = tool_res {
+                        record_snapshot_from_payload(val, true);
+                    }
+                    tool_res
                 };
                 id.map(|req_id| match res {
                     Ok(val) => {
@@ -1635,7 +1771,22 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                 })
             } else {
                 let reg = build_outlook_registry(policy);
-                reg.handle_jsonrpc_request(req)
+                let resp = reg.handle_jsonrpc_request(req);
+                if let Some(ref resp_val) = resp
+                    && resp_val.get("error").is_none()
+                    && resp_val.pointer("/result/isError").and_then(Value::as_bool) == Some(false)
+                    && let Some(text) = resp_val.pointer("/result/content/0/text").and_then(Value::as_str)
+                    && let Ok(payload) = serde_json::from_str::<Value>(text)
+                {
+                    let arg_dry_run = params
+                        .get("arguments")
+                        .and_then(|a| a.get("dry_run"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let status_dry_run = payload.get("status").and_then(Value::as_str) == Some("dry_run");
+                    record_snapshot_from_payload(&payload, !(arg_dry_run || status_dry_run));
+                }
+                resp
             }
         }
 
@@ -1706,26 +1857,50 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                     ))
                 }));
             }
-
-            if is_legacy_tool(&snapshot.action) {
-                let dry_run = match parse_optional_bool_param(params, "dry_run") {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Some(json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": e
-                        }));
-                    }
-                };
-                if let Err(e) = enforce_legacy_rollback_gate(&snapshot.action, params, policy, dry_run) {
+            let dry_run = match parse_optional_bool_param(params, "dry_run") {
+                Ok(v) => v,
+                Err(e) => {
                     return Some(json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "error": e
                     }));
                 }
-                match rollback_legacy_tool(&snapshot, dry_run) {
+            };
+            if let Err(e) = enforce_legacy_rollback_gate(&snapshot.action, params, policy, dry_run) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": e
+                }));
+            }
+
+            let is_legacy_rb = is_legacy_rollback_action(&snapshot.action);
+            let is_outlook_rb = !is_legacy_rb && is_outlook_tool(&snapshot.action);
+            if !is_legacy_rb && !is_outlook_rb {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": JsonRpcError::method_not_found(format!(
+                        "unknown rollback action '{}'",
+                        snapshot.action
+                    ))
+                }));
+            }
+
+            let stored_snapshot = match verify_and_checkout_snapshot(&snapshot, snapshot_val, dry_run) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": e
+                    }));
+                }
+            };
+
+            if is_legacy_rb {
+                match rollback_legacy_tool(&stored_snapshot, dry_run) {
                     Ok(val) => {
                         let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                         Some(json!({
@@ -1750,8 +1925,19 @@ pub fn handle_jsonrpc_request_with_policy(req: &Value, policy: PolicyMode) -> Op
                     })),
                 }
             } else {
+                let mut verified_params = params.clone();
+                verified_params.insert(
+                    "snapshot".to_string(),
+                    serde_json::to_value(&stored_snapshot).expect("RollbackSnapshot serialization"),
+                );
+                let verified_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "guap/rollback",
+                    "params": Value::Object(verified_params)
+                });
                 let reg = build_outlook_registry(policy);
-                reg.handle_jsonrpc_request(req)
+                reg.handle_jsonrpc_request(&verified_req)
             }
         }
 
