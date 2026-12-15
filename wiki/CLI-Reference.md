@@ -1,6 +1,6 @@
 # CLI Reference (`mail2rust`)
 
-Invoking `mail2rust` with no arguments launches the platform-default desktop GUI (`mail2rust-win32.exe` on Windows; `mail2rust-iced` on Linux/macOS).
+Invoking `mail2rust` with no arguments launches the platform-default desktop GUI (`mail2rust-win32.exe` on Windows; `mail2rust-iced` on Linux).
 
 ---
 
@@ -61,7 +61,7 @@ mail2rust eml [SOURCE] [DESTINATION] \
   [--max-per-dir <N>] [--html-index] [--manifest-csv <PATH>]
 ```
 
-### 4. `search` — Zero-Copy Regex e-Discovery Search & Extraction
+### 4. `search` — Streaming Regex e-Discovery Search & Extraction
 ```bash
 mail2rust search [SOURCE] [DESTINATION] \
   [-r|--rules <FILE>] [-p|--pattern <REGEX>...] \

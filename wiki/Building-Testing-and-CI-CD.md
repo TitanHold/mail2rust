@@ -19,8 +19,8 @@ sudo apt-get update && sudo apt-get install -y \
   libxkbcommon-x11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 ```
 
-### macOS (`aarch64-apple-darwin` & `x86_64-apple-darwin`)
-- Xcode Command Line Tools (`xcode-select --install`) and Rust `1.89+`.
+### macOS (`Unsupported for Now`)
+- Platform Support: Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
 ---
 
@@ -41,7 +41,7 @@ cargo build --workspace --release
 
 ## 3. GitHub Actions CI, CodeQL, `cargo-deny` & Policy G10 Releases
 
-- **`.github/workflows/ci.yml`**: Runs `cargo fmt --check` (Linux), `cargo clippy -- -D warnings`, `cargo test --workspace`, and `cargo build --workspace --release` across `ubuntu-latest`, `windows-latest`, and `macos-latest`, plus `EmbarkStudios/cargo-deny-action@v2` (`deny.toml`) auditing `advisories bans licenses sources`.
+- **`.github/workflows/ci.yml`**: Runs `cargo fmt --check` (Linux), `cargo clippy -- -D warnings`, `cargo test --workspace`, and `cargo build --workspace --release` across `ubuntu-latest` and `windows-latest`, plus `EmbarkStudios/cargo-deny-action@v2` (`deny.toml`) auditing `advisories bans licenses sources`.
 - **`.github/workflows/codeql.yml`**: Automated GitHub CodeQL static security scanning covering Rust source code and GitHub Actions workflows on pushes, pull requests, and weekly schedules.
-- **`.github/workflows/release.yml`**: Governed by **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` UTC date + 4-character lowercase commit SHA Git tags; Cargo SemVer `YYYY.M.D+<h4 >`) with protected `release-approval` environments; builds release archives for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin`, embeds `SBOM-crates.txt` (`cargo tree --workspace --locked`), generates per-archive `.sha256` sidecars and `SHA256SUMS.txt`, and publishes GitHub Releases.
+- **`.github/workflows/release.yml`**: Governed by **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` UTC date + 4-character lowercase commit SHA Git tags; Cargo SemVer `YYYY.M.D+<h4 >`) with protected `release-approval` environments; builds release archives for `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` (macOS is currently not supported for the time being), embeds `SBOM-crates.txt` (`cargo tree --workspace --locked`), generates per-archive `.sha256` sidecars and `SHA256SUMS.txt`, and publishes GitHub Releases.
 - **`packaging/`**: Houses ready-to-submit WinGet (`packaging/winget/`) and Homebrew (`packaging/homebrew/mail2rust.rb`) manifests.

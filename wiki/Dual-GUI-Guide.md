@@ -5,7 +5,7 @@
 | Feature / Surface | `mail2rust-win32` | `mail2rust-iced` |
 | :--- | :--- | :--- |
 | **Rendering Stack** | Native Win32 Common Controls (`winsafe 0.0.29`) | Iced `0.14` (`wgpu` + `tiny-skia` CPU fallback) |
-| **Platforms** | Windows (`x86_64`, default Windows GUI) | Linux, macOS, Windows (`mail2rust gui --iced`) |
+| **Platforms** | Windows (`x86_64`, default Windows GUI) | Windows, Linux (`mail2rust gui --iced`) |
 | **Zero-GPU / RDP Safety** | 100% Win32 GDI / ComCtl v6 — runs over Windows Server RDP & VMs | `ICED_BACKEND=tiny-skia` software rasterizer fallback |
 | **Mailbox Browser & Folder Tree** | Hierarchical folder pane, virtualized message list, checkbox selection, quick search filter | Folder sidebar, searchable message table with read/flagged/attachment badges, multi-select checkboxes |
 | **Message & MAPI Inspector** | Formatted message preview, headers tab, raw RFC 5322 MIME view, and MAPI / Hex stream inspector | Rich message reader, header table, attachment extractor, and raw MAPI property / hex viewer |
@@ -20,7 +20,7 @@
 ## Launching the Desktop Studios
 
 ```powershell
-# Launch the default GUI (mail2rust-win32 on Windows; mail2rust-iced on Linux/macOS)
+# Launch the default GUI (mail2rust-win32 on Windows; mail2rust-iced on Linux)
 mail2rust
 # or
 mail2rust gui

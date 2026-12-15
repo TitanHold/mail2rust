@@ -16,7 +16,7 @@ flowchart LR
     MCP["mail2rust-mcp<br/>JSON-RPC 2.0 stdio Server<br/>(15 Agent Tools)"]
     CLI["mail2rust-cli<br/>22 Subcommands + Dual-GUI Launcher"]
     WIN32["mail2rust-win32<br/>Native WinSafe 0.0.29 GUI<br/>(Windows Default)"]
-    ICED["mail2rust-iced<br/>Iced 0.14 Cross-Platform GUI<br/>(Linux, macOS, Windows)"]
+    ICED["mail2rust-iced<br/>Iced 0.14 Cross-Platform GUI<br/>(Windows, Linux)"]
 
     PST --> CORE
     EML --> CORE
@@ -92,7 +92,7 @@ flowchart LR
 - **`mail2rust-outlook`**: Pure-Rust `.NK2` / `Stream_Autocomplete_*.dat` AutoComplete parser/editor, attachment extractor/stripper, correspondent statistics, OAB/vCard/PST contacts decoder, and COM/VSTO/XLL/WLL/DOTM/OTM Office add-ins inspector (`guap-table` + `guap-export` backed).
 - **`mail2rust-cli`**: Unified 22-subcommand binary (`mail2rust`) with two-stage `Ctrl+C` graceful checkpoint shutdown and native GUI dispatching.
 - **`mail2rust-win32`**: Native Windows desktop GUI built on **WinSafe `0.0.29`** (Win32 Common Controls v6, zero GPU/WebView2 overhead).
-- **`mail2rust-iced`**: Cross-platform pure-Rust GUI built on **Iced `0.14`** (`wgpu` + `tiny-skia` software fallback) for Linux, macOS, and Windows (`mail2rust gui --iced`).
+- **`mail2rust-iced`**: Cross-platform pure-Rust GUI built on **Iced `0.14`** (`wgpu` + `tiny-skia` software fallback) for Windows and Linux (`mail2rust gui --iced`).
 - **`mail2rust-mcp`**: JSON-RPC 2.0 `stdio` Model Context Protocol server (`2024-11-05`) exposing 15 structured email migration, PST validation, Outlook/NK2/Office, search, and forensic tools (`8` read-only + `7` mutating, defaulting to `PolicyMode::ReadOnlyOnly` `-32003` enforced **before** `-32602` `validate_against_schema` validation), advertising `capabilities.experimental.guapRollback = true`, and handling `guap/rollback` compensating restores.
 
 ---

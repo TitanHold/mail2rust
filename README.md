@@ -14,6 +14,8 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 > [!WARNING]
 > **Status: Alpha — Active Development, Not Ready for Public Use** — `mail2rust` is currently under active development; APIs, CLI flags, and packaging formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
+> **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
+
 **`mail2rust`** is a memory-safe, multi-platform email and mailbox conversion suite written in **100% pure Rust**. It converts between **MBOX**, **Maildir / Maildir++**, **Outlook PST**, **Outlook MSG**, **Apple Mail EMLX**, **Outlook for Mac OLM**, **Thunderbird MSF/SBD**, **MH / Sylpheed / Claws Mail**, **MMDF**, **Emacs Babyl**, and **EML hierarchies** with checksum-verified MIME fidelity, conversation thread preservation, and cryptographic chain-of-custody tracking.
 
 ---
@@ -22,7 +24,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 | Capability | `mail2mail` (Python) | `mail2rust` (Pure Rust) |
 | :--- | :--- | :--- |
-| **Outlook `.pst` Generation** | Requires Windows + classic Microsoft Outlook (`pywin32`) | **Pure-Rust `[MS-PST]` Engine** — runs on Windows, Linux, and macOS without Outlook! |
+| **Outlook `.pst` Generation** | Requires Windows + classic Microsoft Outlook (`pywin32`) | **Pure-Rust `[MS-PST]` Engine** — runs on Windows and Linux without Outlook! |
 | **Conversion Throughput** | Not benchmarked | **Not benchmarked yet** (no benchmark suite exists; earlier per-second figures were estimates) |
 | **Memory Footprint** | Not measured | **Not measured yet** |
 | **PST Multi-Volume Splitting** | Sequential byte limits | **Conversation Thread Clustering** (replies stay unified across volume boundaries) |
@@ -71,7 +73,7 @@ cargo build --workspace --release
 
 Workspace binaries emitted under `target/release/`: `mail2rust` (CLI & launcher), `mail2rust-win32` (Windows Native Win32 GUI), `mail2rust-iced` (Cross-Platform Iced 0.14 GUI), and `mail2rust-mcp` (15-tool `stdio` MCP server).
 
-> Draft **WinGet** and **Homebrew** packaging manifests are tracked under [`packaging/`](packaging/), and dependency advisories/licenses are audited with `cargo-deny` ([`deny.toml`](deny.toml)).
+> Draft **WinGet** and **Linux Homebrew** packaging manifests are tracked under [`packaging/`](packaging/), and dependency advisories/licenses are audited with `cargo-deny` ([`deny.toml`](deny.toml)).
 
 ---
 
@@ -141,7 +143,7 @@ cd mail2rust
 cargo build --release --workspace
 
 # The compiled executables are located at:
-# CLI:       target/release/mail2rust.exe (Windows) or target/release/mail2rust (Linux/macOS)
+# CLI:       target/release/mail2rust.exe (Windows) or target/release/mail2rust (Linux)
 # Win32 GUI: target/release/mail2rust-win32.exe (Windows default desktop UI)
 # Iced GUI:  target/release/mail2rust-iced.exe / mail2rust-iced (Cross-platform UI)
 # MCP:       target/release/mail2rust-mcp.exe / mail2rust-mcp
@@ -150,7 +152,7 @@ cargo build --release --workspace
 ### Launch Dual Pure-Rust GUIs
 Launch the native Windows Win32 console (`mail2rust-win32`) or cross-platform Iced studio (`mail2rust-iced`):
 ```bash
-# Default GUI for the host OS (mail2rust-win32 on Windows, mail2rust-iced on Linux/macOS):
+# Default GUI for the host OS (mail2rust-win32 on Windows, mail2rust-iced on Linux):
 mail2rust gui
 
 # Explicitly launch the cross-platform Iced GUI on any OS:
@@ -564,7 +566,7 @@ Or use the standalone `mail2rust-mcp` binary package configured in [`smithery.ya
 | **OAuth 2.0 & App Password Diagnostics** | Basic | **Yes (`XOAUTH2`, `OAUTHBEARER`, `oauth-login`, `app-passwords`, automated error diagnostics & GUI)** | **Exceeds** |
 | **Multi-Format Mailbox Merger** | Manual individual conversions | **Yes (`mail2rust merge` & GUI)** — Merge PST, MBOX, Maildir, EMLX, MSG, OLM, VCF, ICS, and Takeout ZIP with cross-source deduplication | **Exceeds** |
 | **Direct IMAP Server-to-Server Sync** | No (requires exporting to local disk) | **Yes (`mail2rust imap-sync` & GUI)** — 100% in-memory streaming over TLS, zero disk footprint | **Exceeds** |
-| **PST Writing** | Requires Windows Outlook MAPI COM DLLs | **100% Pure Rust [MS-PST] NDB Engine** | **Exceeds** (Works on Linux/macOS/Win) |
+| **PST Writing** | Requires Windows Outlook MAPI COM DLLs | **100% Pure Rust [MS-PST] NDB Engine** | **Exceeds** (Works on Linux/Win) |
 | **PST CRC32 & B-Tree Validator** | No | **Yes (`validate-pst`)** | **Exceeds** |
 | **All Mailbox Formats (15+)** | Yes | **Yes** (MBOX, Maildir, EML, EMLX, MSG, OLM, MH, MMDF, Babyl) | **Parity** |
 | **Archive Ingestion (.zip, .gz)** | Yes | **Yes** (Takeout .zip, .mbox.gz, .eml.gz) | **Parity** |

@@ -18,7 +18,7 @@ wingetcreate submit .\packaging\winget\manifests\t\TitanHold\mail2rust\3.5.0
 
 Installed portable command aliases: `mail2rust`, `mail2rust-win32`, `mail2rust-iced`, `mail2rust-mcp`.
 
-## 2. Homebrew (`macOS` & `Linux`)
+## 2. Homebrew (`Linux`; macOS is currently not supported for the time being)
 
 Copy `packaging/homebrew/mail2rust.rb` into `Formula/mail2rust.rb` of a tap repository (e.g., `TitanHold/homebrew-tap`):
 
