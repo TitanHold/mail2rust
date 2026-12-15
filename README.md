@@ -16,6 +16,16 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release & Screenshots
+
+- **Initial v1 Alpha Release (`2026.12.15-5896`)**: [Mail2Rust v1 Alpha (2026.12.15-5896)](https://github.com/TitanHold/mail2rust/releases/tag/2026.12.15-5896) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
+
+| Native Win32 (`mail2rust-win32.exe`) | Cross-Platform Iced 0.14 (`mail2rust-iced`) |
+| :---: | :---: |
+| ![mail2rust Win32 GUI](docs/screenshots/mail2rust-win32.png) | ![mail2rust Iced GUI](docs/screenshots/mail2rust-iced.png) |
+<!-- GUAP-ALPHA-END -->
+
 **`mail2rust`** is a memory-safe, multi-platform email and mailbox conversion suite written in **100% pure Rust**. It converts between **MBOX**, **Maildir / Maildir++**, **Outlook PST**, **Outlook MSG**, **Apple Mail EMLX**, **Outlook for Mac OLM**, **Thunderbird MSF/SBD**, **MH / Sylpheed / Claws Mail**, **MMDF**, **Emacs Babyl**, and **EML hierarchies** with checksum-verified MIME fidelity, conversation thread preservation, and cryptographic chain-of-custody tracking.
 
 ---
