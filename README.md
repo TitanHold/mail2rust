@@ -14,7 +14,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 > [!WARNING]
 > **Status: Alpha — Active Development, Not Ready for Public Use** — `mail2rust` is currently under active development; APIs, CLI flags, and packaging formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
-**`mail2rust`** is an ultra-fast, memory-safe, multi-platform email and mailbox conversion suite written in **100% pure Rust**. It converts between **MBOX**, **Maildir / Maildir++**, **Outlook PST**, **Outlook MSG**, **Apple Mail EMLX**, **Outlook for Mac OLM**, **Thunderbird MSF/SBD**, **MH / Sylpheed / Claws Mail**, **MMDF**, **Emacs Babyl**, and **EML hierarchies** with zero data loss, bit-exact MIME fidelity, conversation thread preservation, and cryptographic chain-of-custody tracking.
+**`mail2rust`** is a memory-safe, multi-platform email and mailbox conversion suite written in **100% pure Rust**. It converts between **MBOX**, **Maildir / Maildir++**, **Outlook PST**, **Outlook MSG**, **Apple Mail EMLX**, **Outlook for Mac OLM**, **Thunderbird MSF/SBD**, **MH / Sylpheed / Claws Mail**, **MMDF**, **Emacs Babyl**, and **EML hierarchies** with checksum-verified MIME fidelity, conversation thread preservation, and cryptographic chain-of-custody tracking.
 
 ---
 
@@ -59,18 +59,19 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 ---
 
-## Pre-Compiled Binaries & Direct Download
+## Building from Source (Alpha Pre-Release)
 
-Self-contained native executables with **zero external runtime dependencies** (no Microsoft Outlook, no MAPI DLLs, no Python, no Node.js) are compiled and published for every release alongside `LICENSE`, `NOTICE`, and `SHA256SUMS.txt`:
+During Alpha development, build self-contained native executables directly from source with **Rust 1.89+** (no Microsoft Outlook, MAPI DLLs, Python, or Node.js required; prebuilt Beta packages are planned for Q1 2027):
 
-| Platform | Target Architecture | Distribution Package | Included Binaries |
-| :--- | :--- | :--- | :--- |
-| **Windows (64-bit)** | `x86_64-pc-windows-msvc` | [**`mail2rust-x86_64-pc-windows-msvc.zip`**](https://github.com/TitanHold/mail2rust/releases/latest/download/mail2rust-x86_64-pc-windows-msvc.zip) | `mail2rust.exe`, `mail2rust-win32.exe`, `mail2rust-iced.exe`, `mail2rust-mcp.exe` |
-| **Linux (64-bit)** | `x86_64-unknown-linux-gnu` | [**`mail2rust-x86_64-unknown-linux-gnu.tar.gz`**](https://github.com/TitanHold/mail2rust/releases/latest/download/mail2rust-x86_64-unknown-linux-gnu.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
-| **macOS Apple Silicon** | `aarch64-apple-darwin` (M1/M2/M3/M4) | [**`mail2rust-aarch64-apple-darwin.tar.gz`**](https://github.com/TitanHold/mail2rust/releases/latest/download/mail2rust-aarch64-apple-darwin.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
-| **macOS Intel** | `x86_64-apple-darwin` | [**`mail2rust-x86_64-apple-darwin.tar.gz`**](https://github.com/TitanHold/mail2rust/releases/latest/download/mail2rust-x86_64-apple-darwin.tar.gz) | `mail2rust`, `mail2rust-iced`, `mail2rust-mcp` |
+```bash
+git clone https://github.com/TitanHold/mail2rust.git
+cd mail2rust
+cargo build --workspace --release
+```
 
-> Ready-to-submit **WinGet** and **Homebrew** manifests are stored under [`packaging/`](packaging/), and dependency advisories/licenses are audited with `cargo-deny` ([`deny.toml`](deny.toml)).
+Workspace binaries emitted under `target/release/`: `mail2rust` (CLI & launcher), `mail2rust-win32` (Windows Native Win32 GUI), `mail2rust-iced` (Cross-Platform Iced 0.14 GUI), and `mail2rust-mcp` (15-tool `stdio` MCP server).
+
+> Draft **WinGet** and **Homebrew** packaging manifests are tracked under [`packaging/`](packaging/), and dependency advisories/licenses are audited with `cargo-deny` ([`deny.toml`](deny.toml)).
 
 ---
 
@@ -557,7 +558,7 @@ Or use the standalone `mail2rust-mcp` binary package configured in [`smithery.ya
 
 | Capability / Requirement | `mail2mail` (Python) | `mail2rust` (Rust) | Parity Status |
 | :--- | :---: | :---: | :---: |
-| **Model Context Protocol (MCP)** | Yes (5-tool JSON-RPC stdio server) | **Yes (`mail2rust mcp` / `mail2rust-mcp`)** — 15 JSON-RPC stdio tools (`guap-mcp` policy gates) | **Exceeds** |
+| **Model Context Protocol (MCP)** | Yes (8-tool policy-gated JSON-RPC stdio server) | **Yes (`mail2rust mcp` / `mail2rust-mcp`)** — 15 JSON-RPC stdio tools (`guap-mcp` policy gates) | **Exceeds** |
 | **Native Desktop GUI** | Native OS File Pickers + CLI | **Dual Pure-Rust GUIs: WinSafe Win32 (`mail2rust-win32`) + Iced 0.14 (`mail2rust-iced`)** | **Exceeds** (Zero Node.js/Webview) |
 | **Fastmail & JMAP (RFC 8620 / 8621)** | Yes (`mail2jmap.py`) | **Yes (`mail2rust jmap`)** — Pure Rust JSON-over-HTTP client | **Parity** |
 | **OAuth 2.0 & App Password Diagnostics** | Basic | **Yes (`XOAUTH2`, `OAUTHBEARER`, `oauth-login`, `app-passwords`, automated error diagnostics & GUI)** | **Exceeds** |
@@ -579,7 +580,7 @@ Or use the standalone `mail2rust-mcp` binary package configured in [`smithery.ya
 | **Delta Sync & Resumption** | Yes | **Yes** (`--state-file`, `--resume`) | **Parity** |
 | **Forensic Bates Stamping** | Yes (`mail_audit.py`) | **Yes** (`--bates-prefix`, `--bates-start`) | **Parity** |
 | **Root Merkle Hash Digest** | Yes (`mail_audit.py`) | **Yes** (Forensic tamper-evident chain) | **Parity** |
-| **Execution Speed & Concurrency** | Python GIL bound | **Native compiled code (10-50x faster)** | **Exceeds** |
+| **Execution Speed & Concurrency** | Python GIL bound | **Native compiled code** *(not benchmarked yet)* | **Exceeds** |
 | **Zero External Runtime Dependencies** | Requires Python + Pip + pywin32 | **Single standalone static executable** | **Exceeds** |
 
 ---
@@ -590,8 +591,14 @@ Or use the standalone `mail2rust-mcp` binary package configured in [`smithery.ya
 - **Air-Gapped HTML Index CSP**: Generated interactive HTML deliverable indexes enforce `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';` with zero external requests.
 - **MSVC Binary Mitigations & SBOM**: Windows `x86_64` MSVC release builds combine `/STACK:16777216`, Control Flow Guard (`-C control-flow-guard=on`), and CET Shadow Stack (`/CETCOMPAT`), and all release archives ship `SBOM-crates.txt` (`cargo tree --workspace --locked`).
 
+## Wiki Documentation
+
+Explore the full [**`mail2rust` Project Wiki**](https://github.com/TitanHold/mail2rust/wiki):
+- [CLI Reference](https://github.com/TitanHold/mail2rust/wiki/CLI-Reference)
+- [MCP Server Guide](https://github.com/TitanHold/mail2rust/wiki/MCP-Server-Guide)
+- [Outlook NK2, Attachments & Office Add-Ins](https://github.com/TitanHold/mail2rust/wiki/Outlook-NK2-Attachments-and-Office-Addins)
+- [PST Internals and Capacity Splitting](https://github.com/TitanHold/mail2rust/wiki/PST-Internals-and-Capacity-Splitting)
+
 ## License
 
 Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
-
-Explore the full [**Project Wiki**](https://github.com/TitanHold/mail2rust/wiki) ([Outlook NK2, Attachments & Office Add-Ins](https://github.com/TitanHold/mail2rust/wiki/Outlook-NK2-Attachments-and-Office-Addins), [CLI Reference](https://github.com/TitanHold/mail2rust/wiki/CLI-Reference), [MCP Server Guide](https://github.com/TitanHold/mail2rust/wiki/MCP-Server-Guide)).
