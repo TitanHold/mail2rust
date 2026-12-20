@@ -553,6 +553,9 @@ enum Commands {
         /// Allow read-only tools and dry_run=true previews of mutating tools, while rejecting all live writes (-32003)
         #[arg(long)]
         dry_run_only: bool,
+        /// Directory for persistent cross-process rollback snapshot authentication (optional)
+        #[arg(long, value_name = "PATH")]
+        rollback_dir: Option<PathBuf>,
     },
     /// Inspect or safely edit Outlook AutoComplete (.NK2 / Stream_Autocomplete_*.dat)
     Nk2 {
@@ -1895,10 +1898,12 @@ mod tests {
                 tools,
                 allow_mutating,
                 dry_run_only,
+                rollback_dir,
             }) => {
                 assert!(!tools);
                 assert!(!allow_mutating);
                 assert!(dry_run_only);
+                assert!(rollback_dir.is_none());
                 assert_eq!(
                     mail2rust_mcp::PolicyMode::from_flags(allow_mutating, dry_run_only),
                     mail2rust_mcp::PolicyMode::DryRunOnly
@@ -1907,17 +1912,27 @@ mod tests {
             _ => panic!("expected Commands::Mcp"),
         }
 
-        let cli_both = Cli::try_parse_from(["mail2rust", "mcp", "--allow-mutating", "--dry-run-only"]).unwrap();
+        let cli_both = Cli::try_parse_from([
+            "mail2rust",
+            "mcp",
+            "--allow-mutating",
+            "--dry-run-only",
+            "--rollback-dir",
+            "/tmp/m2r-rb",
+        ])
+        .unwrap();
         match cli_both.command {
             Some(Commands::Mcp {
                 allow_mutating,
                 dry_run_only,
+                rollback_dir,
                 ..
             }) => {
                 assert_eq!(
                     mail2rust_mcp::PolicyMode::from_flags(allow_mutating, dry_run_only),
                     mail2rust_mcp::PolicyMode::DryRunOnly
                 );
+                assert_eq!(rollback_dir, Some(PathBuf::from("/tmp/m2r-rb")));
             }
             _ => panic!("expected Commands::Mcp"),
         }
