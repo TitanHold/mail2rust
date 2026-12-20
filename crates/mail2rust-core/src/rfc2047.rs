@@ -57,22 +57,45 @@ pub fn decode_rfc2047(input: &str) -> String {
 }
 
 fn try_parse_encoded_word(slice: &[u8]) -> Option<(String, usize)> {
+    const MAX_ENCODED_WORD_SCAN: usize = 1024;
     if !slice.starts_with(b"=?") {
         return None;
     }
+    // Bound per-token scan to prevent O(N^2) backtracking on repeated unclosed "=?" sequences.
+    let bounded = &slice[..slice.len().min(MAX_ENCODED_WORD_SCAN)];
     // Format: =?charset?encoding?encoded_text?=
-    let rest = &slice[2..];
+    let rest = &bounded[2..];
     let first_delim = rest.iter().position(|&b| b == b'?')?;
     let charset_bytes = &rest[..first_delim];
+    if charset_bytes.is_empty() || charset_bytes.iter().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
     let charset = std::str::from_utf8(charset_bytes).ok()?.to_lowercase();
 
     let enc_rest = &rest[first_delim + 1..];
     let second_delim = enc_rest.iter().position(|&b| b == b'?')?;
     let enc_type_bytes = &enc_rest[..second_delim];
+    if enc_type_bytes.len() != 1 {
+        return None;
+    }
     let enc_type = std::str::from_utf8(enc_type_bytes).ok()?.to_uppercase();
 
     let payload_rest = &enc_rest[second_delim + 1..];
-    let end_delim = payload_rest.windows(2).position(|w| w == b"?=")?;
+    // RFC 2047 encoded-text forbids spaces/control chars and bare '?'; terminate early if seen.
+    let mut end_delim = None;
+    for i in 0..payload_rest.len() {
+        let b = payload_rest[i];
+        if b == b'?' {
+            if payload_rest.get(i + 1) == Some(&b'=') {
+                end_delim = Some(i);
+            }
+            break;
+        }
+        if b.is_ascii_whitespace() || b.is_ascii_control() {
+            break;
+        }
+    }
+    let end_delim = end_delim?;
     let payload = &payload_rest[..end_delim];
 
     let total_len = 2 + first_delim + 1 + second_delim + 1 + end_delim + 2;
@@ -284,5 +307,18 @@ mod tests {
         let raw = "=?UTF-8?Q?RE:_500_Enterprise_Way_<Confidential>?=";
         let safe = sanitize_filename(raw, 50);
         assert_eq!(safe, "RE_ 500 Enterprise Way _Confidential_");
+    }
+
+    #[test]
+    fn test_rfc2047_repeated_unclosed_is_linear_time() {
+        let hostile = "=?a?b?x".repeat(50_000);
+        let start = std::time::Instant::now();
+        let out = decode_rfc2047(&hostile);
+        assert_eq!(out, hostile);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "decode_rfc2047 took {:?} (expected linear time)",
+            start.elapsed()
+        );
     }
 }

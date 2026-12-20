@@ -175,15 +175,17 @@ impl EmlReader {
     }
 
     fn split_headers_and_body(bytes: &[u8]) -> (&[u8], &[u8]) {
-        for i in 0..bytes.len().saturating_sub(3) {
-            if &bytes[i..i + 4] == b"\r\n\r\n" {
+        // Find the earliest header/body separator (\r\n\r\n or \n\n) in a single left-to-right pass
+        // so LF-only messages containing \r\n\r\n in the body cannot spoof headers or lose body data.
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'\r' && i + 3 < bytes.len() && &bytes[i..i + 4] == b"\r\n\r\n" {
                 return (&bytes[..i], &bytes[i + 4..]);
             }
-        }
-        for i in 0..bytes.len().saturating_sub(1) {
-            if &bytes[i..i + 2] == b"\n\n" {
+            if bytes[i] == b'\n' && bytes[i + 1] == b'\n' {
                 return (&bytes[..i], &bytes[i + 2..]);
             }
+            i += 1;
         }
         (bytes, &[])
     }
@@ -539,5 +541,20 @@ impl EmlReader {
             i += 1;
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lf_headers_not_spoofed_by_crlf_blank_line_in_body() {
+        let raw = b"From: real@example.com\nSubject: Real Subject\n\nBody start\nFrom: spoof@evil.com\nSubject: Spoofed\r\n\r\nBody tail";
+        let msg = EmlReader::parse(raw, vec!["Inbox".to_string()]).expect("parse LF eml");
+        assert_eq!(msg.from.email, "real@example.com");
+        assert_eq!(msg.subject, "Real Subject");
+        assert!(msg.body_text.contains("Body start"));
+        assert!(msg.body_text.contains("Body tail"));
     }
 }

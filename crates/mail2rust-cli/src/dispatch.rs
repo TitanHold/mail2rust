@@ -274,7 +274,7 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let effective_bytes = max_pst_size
                 .as_deref()
                 .and_then(|sz| parse_size_bytes(sz).ok())
-                .unwrap_or((*max_pst_gb) * 1024 * 1024 * 1024);
+                .unwrap_or_else(|| max_pst_gb.saturating_mul(1024 * 1024 * 1024));
             let enc: PstEncryption = if !*compress && *encryption == CliPstEncryption::Permute {
                 PstEncryption::None
             } else {
@@ -500,9 +500,9 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let max_bytes = if let Some(sz) = split_size {
-                parse_size_bytes(sz).unwrap_or(max_volume_mb * 1024 * 1024)
+                parse_size_bytes(sz).unwrap_or_else(|_| max_volume_mb.saturating_mul(1024 * 1024))
             } else {
-                max_volume_mb * 1024 * 1024
+                max_volume_mb.saturating_mul(1024 * 1024)
             };
 
             let split_mode = if let Some("year") = split_by.as_deref() {
@@ -1018,9 +1018,17 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("\nPlease open the following authorization URL in your browser to sign in:\n");
             println!("  {}\n", auth_url);
 
+            println!("Listening for authorization redirect on port {}...", port);
+            println!("(Press Ctrl+C to cancel)\n");
+
+            // Bind the loopback listener BEFORE launching the browser to avoid redirect races.
+            let listener = std::net::TcpListener::bind(format!("127.0.0.1:{}", port))?;
+
             if cfg!(windows) {
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &auth_url])
+                // Invoke url.dll directly without cmd.exe so '&' query separators in auth_url
+                // cannot split the command or invoke arbitrary commands.
+                let _ = std::process::Command::new("rundll32.exe")
+                    .args(["url.dll,FileProtocolHandler", &auth_url])
                     .spawn();
             } else if cfg!(target_os = "macos") {
                 let _ = std::process::Command::new("open").arg(&auth_url).spawn();
@@ -1028,39 +1036,40 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = std::process::Command::new("xdg-open").arg(&auth_url).spawn();
             }
 
-            println!("Listening for authorization redirect on port {}...", port);
-            println!("(Press Ctrl+C to cancel)\n");
+            let code = loop {
+                let (mut socket, _) = listener.accept()?;
+                let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(15)));
 
-            let listener = std::net::TcpListener::bind(format!("127.0.0.1:{}", port))?;
-            let (mut socket, _) = listener.accept()?;
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut socket, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
 
-            let mut buf = [0u8; 4096];
-            let n = std::io::Read::read(&mut socket, &mut buf)?;
-            let req = String::from_utf8_lossy(&buf[..n]);
-
-            let code = req
-                .lines()
-                .next()
-                .and_then(|line| {
-                    if let Some(query_start) = line.find('?') {
-                        let end = line.find(" HTTP/").unwrap_or(line.len());
-                        let query = &line[query_start + 1..end];
-                        for pair in query.split('&') {
-                            if let Some(c) = pair.strip_prefix("code=") {
-                                return Some(percent_decode_query_param(c));
-                            }
-                        }
+                match parse_oauth_callback_request(&req, &state) {
+                    Ok(code) => {
+                        let html_response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n\
+                            <html><body style='font-family:sans-serif;text-align:center;padding:50px;'>\
+                            <h2>Authentication Successful!</h2>\
+                            <p>Mail2Rust has received your authorization code. You may close this tab.</p>\
+                            </body></html>";
+                        let _ = std::io::Write::write_all(&mut socket, html_response.as_bytes());
+                        break code;
                     }
-                    None
-                })
-                .ok_or_else(|| "Failed to extract authorization code from redirect request".to_string())?;
-
-            let html_response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n\
-                <html><body style='font-family:sans-serif;text-align:center;padding:50px;'>\
-                <h2>Authentication Successful!</h2>\
-                <p>Mail2Rust has received your authorization code. You may close this tab.</p>\
-                </body></html>";
-            let _ = std::io::Write::write_all(&mut socket, html_response.as_bytes());
+                    Err(OAuthCallbackError::IgnorePath) => {
+                        let _ = std::io::Write::write_all(
+                            &mut socket,
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    Err(OAuthCallbackError::Fatal(msg)) => {
+                        let _ = std::io::Write::write_all(
+                            &mut socket,
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nOAuth callback rejected.",
+                        );
+                        return Err(msg.into());
+                    }
+                }
+            };
 
             println!("Authorization code received! Exchanging code for tokens over TLS...");
             let tokens = mail2rust_imap::exchange_code_for_token(prov, client_id, client_secret, &code, &redirect_uri)?;
@@ -1519,4 +1528,101 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OAuthCallbackError {
+    IgnorePath,
+    Fatal(String),
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_oauth_callback_request(req: &str, expected_state: &str) -> Result<String, OAuthCallbackError> {
+    let request_line = req
+        .lines()
+        .next()
+        .ok_or_else(|| OAuthCallbackError::Fatal("Empty OAuth redirect request".to_string()))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method != "GET" {
+        return Err(OAuthCallbackError::IgnorePath);
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+    if path != "/callback" {
+        return Err(OAuthCallbackError::IgnorePath);
+    }
+
+    let mut code = None;
+    let mut state = None;
+    let mut oauth_error = None;
+    for pair in query.split('&') {
+        if let Some(c) = pair.strip_prefix("code=") {
+            code = Some(percent_decode_query_param(c));
+        } else if let Some(s) = pair.strip_prefix("state=") {
+            state = Some(percent_decode_query_param(s));
+        } else if let Some(e) = pair.strip_prefix("error=") {
+            oauth_error = Some(percent_decode_query_param(e));
+        }
+    }
+
+    if let Some(err) = oauth_error {
+        return Err(OAuthCallbackError::Fatal(format!(
+            "OAuth provider returned error: {err}"
+        )));
+    }
+
+    let got_state = state.ok_or_else(|| {
+        OAuthCallbackError::Fatal("OAuth callback rejected: missing state parameter (possible CSRF)".to_string())
+    })?;
+    if !constant_time_eq(got_state.as_bytes(), expected_state.as_bytes()) {
+        return Err(OAuthCallbackError::Fatal(
+            "OAuth callback rejected: state parameter mismatch (possible CSRF)".to_string(),
+        ));
+    }
+
+    code.filter(|c| !c.is_empty()).ok_or_else(|| {
+        OAuthCallbackError::Fatal("Failed to extract authorization code from redirect request".to_string())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_callback_verifies_state_and_ignores_favicon() {
+        assert_eq!(
+            parse_oauth_callback_request("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "nonce-123"),
+            Err(OAuthCallbackError::IgnorePath)
+        );
+        assert!(matches!(
+            parse_oauth_callback_request("GET /callback?code=abc HTTP/1.1\r\n\r\n", "nonce-123"),
+            Err(OAuthCallbackError::Fatal(msg)) if msg.contains("missing state")
+        ));
+        assert!(matches!(
+            parse_oauth_callback_request("GET /callback?code=abc&state=wrong HTTP/1.1\r\n\r\n", "nonce-123"),
+            Err(OAuthCallbackError::Fatal(msg)) if msg.contains("state parameter mismatch")
+        ));
+        assert_eq!(
+            parse_oauth_callback_request(
+                "GET /callback?code=auth%2B123&state=nonce-123 HTTP/1.1\r\n\r\n",
+                "nonce-123"
+            ),
+            Ok("auth+123".to_string())
+        );
+    }
 }

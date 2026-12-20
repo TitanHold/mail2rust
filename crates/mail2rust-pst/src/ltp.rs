@@ -86,7 +86,7 @@ pub const MAX_PROPERTY_CONTEXT_BYTES: usize = 60_000;
 
 /// Tag of preservation chunk `index` (chunk 0 is `PR_MAIL2RUST_PRESERVED`).
 pub fn mail2rust_chunk_tag(index: u32) -> u32 {
-    ((0x8542u32 + index) << 16) | 0x0102
+    (0x8542u32.wrapping_add(index) << 16) | 0x0102
 }
 
 /// Builds a minimal conformant `0x7C` table whose only column is
@@ -306,6 +306,7 @@ impl ParsedPropertyContext {
             &heap,
             hid_root,
             b_idx_levels,
+            cb_key as usize,
             8,
             &mut records,
             &mut visited,
@@ -435,7 +436,10 @@ impl ParsedPropertyContext {
                 let off = u32::from_le_bytes(bytes[4 + i * 4..8 + i * 4].try_into().ok()?) as usize;
                 offsets.push(off);
             }
-            if offsets.first().copied().unwrap_or(0) >= table_end && offsets.iter().all(|&o| o <= bytes.len()) {
+            if offsets.first().copied().unwrap_or(0) >= table_end
+                && offsets.iter().all(|&o| o <= bytes.len())
+                && offsets.windows(2).all(|w| w[0] <= w[1])
+            {
                 let mut out = Vec::with_capacity(count);
                 for i in 0..count {
                     let start = offsets[i];
@@ -538,6 +542,7 @@ fn collect_bth_records<'a>(
     heap: &HnPage<'a>,
     hid: u32,
     level: u8,
+    cb_key: usize,
     rec_size: usize,
     out: &mut Vec<&'a [u8]>,
     visited: &mut HashSet<u32>,
@@ -570,10 +575,9 @@ fn collect_bth_records<'a>(
             out.push(chunk);
         }
     } else {
-        let idx_entry_size = rec_size.saturating_sub(4).max(4) + 4;
-        // BTHIDX: key (cbKey) + hidNextLevel (4)
-        let stride = if buf.len().is_multiple_of(6) { 6 } else { idx_entry_size };
-        if stride >= 6 {
+        // BTHIDX entry layout: key (cbKey) + hidNextLevel (4 bytes)
+        let stride = cb_key.saturating_add(4);
+        if cb_key > 0 && stride >= 5 {
             for chunk in buf.chunks_exact(stride) {
                 if out.len() >= max_records || *total_bytes >= max_bytes {
                     return;
@@ -583,6 +587,7 @@ fn collect_bth_records<'a>(
                     heap,
                     child_hid,
                     level - 1,
+                    cb_key,
                     rec_size,
                     out,
                     visited,
@@ -771,6 +776,7 @@ impl TableContext {
             && bth_hdr.len() >= 8
             && bth_hdr[0] == 0xB5
         {
+            let cb_key = bth_hdr[1] as usize;
             let b_idx_levels = bth_hdr[3];
             let hid_root = u32::from_le_bytes(bth_hdr[4..8].try_into().unwrap_or([0; 4]));
             let mut recs = Vec::new();
@@ -780,6 +786,7 @@ impl TableContext {
                 &heap,
                 hid_root,
                 b_idx_levels,
+                cb_key,
                 8,
                 &mut recs,
                 &mut visited,
@@ -1088,6 +1095,7 @@ mod tests {
             &heap,
             0x40,
             1,
+            2,
             8,
             &mut out,
             &mut visited,
@@ -1107,6 +1115,7 @@ mod tests {
             &heap,
             0x40,
             1,
+            2,
             8,
             &mut out_rec,
             &mut visited_rec,
@@ -1126,6 +1135,7 @@ mod tests {
             &heap,
             0x40,
             1,
+            2,
             8,
             &mut out_bytes,
             &mut visited_bytes,
@@ -1136,5 +1146,75 @@ mod tests {
         );
         assert_eq!(out_bytes.len(), 2);
         assert_eq!(bytes_used, 16);
+    }
+
+    #[test]
+    fn collect_bth_records_handles_tc_4byte_key_index_divisible_by_6() {
+        // 3 index entries with cbKey=4 -> 24 bytes (divisible by both 6 and 8).
+        // Must use stride 8 (cb_key + 4), not stride 6!
+        let leaf1 = [1u8; 8];
+        let leaf2 = [2u8; 8];
+        let leaf3 = [3u8; 8];
+        let mut idx_node = Vec::new();
+        idx_node.extend_from_slice(&10u32.to_le_bytes());
+        idx_node.extend_from_slice(&0x20u32.to_le_bytes()); // HID 1
+        idx_node.extend_from_slice(&20u32.to_le_bytes());
+        idx_node.extend_from_slice(&0x40u32.to_le_bytes()); // HID 2
+        idx_node.extend_from_slice(&30u32.to_le_bytes());
+        idx_node.extend_from_slice(&0x60u32.to_le_bytes()); // HID 3
+        assert_eq!(idx_node.len(), 24);
+
+        let page_bytes = build_hn_page(&[&leaf1, &leaf2, &leaf3, &idx_node]);
+        let heap = HnPage::parse(&page_bytes).expect("valid HnPage");
+
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        let mut total_bytes = 0usize;
+        collect_bth_records(
+            &heap,
+            0x80,
+            1,
+            4,
+            8,
+            &mut out,
+            &mut visited,
+            &mut total_bytes,
+            MAX_BTH_RECORDS,
+            MAX_BTH_BYTES,
+            0,
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], &leaf1);
+        assert_eq!(out[1], &leaf2);
+        assert_eq!(out[2], &leaf3);
+    }
+
+    #[test]
+    fn get_mv_binary_rejects_non_monotonic_amplification_offsets() {
+        // Craft non-monotonic alternating offsets [table_end, len, table_end, len, ...]
+        let count = 64u32;
+        let table_end = 4 + (count as usize) * 4;
+        let payload_len = table_end + 1024;
+        let mut buf = Vec::with_capacity(payload_len);
+        buf.extend_from_slice(&count.to_le_bytes());
+        for i in 0..count {
+            let off = if i % 2 == 0 {
+                table_end as u32
+            } else {
+                payload_len as u32
+            };
+            buf.extend_from_slice(&off.to_le_bytes());
+        }
+        buf.resize(payload_len, 0xAA);
+
+        let mut props = HashMap::new();
+        props.insert(PR_DISTLIST_MEMBERS, buf);
+        let pc = ParsedPropertyContext { properties: props };
+        let mv = pc.get_mv_binary(PR_DISTLIST_MEMBERS).unwrap_or_default();
+        let total_bytes: usize = mv.iter().map(Vec::len).sum();
+        assert!(
+            total_bytes <= payload_len,
+            "MV binary decoded {total_bytes} bytes from {payload_len}-byte payload"
+        );
     }
 }

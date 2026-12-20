@@ -1478,3 +1478,44 @@ fn test_issued_snapshot_registry_bounded_at_1024_entries() {
         );
     }
 }
+
+#[test]
+fn test_audit_dry_run_does_not_leak_existing_file_contents_and_bounded_line_rejects_oversized() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let secret_file = temp_dir.path().join("secret.txt");
+    std::fs::write(&secret_file, "TOP_SECRET_OAUTH_TOKEN_DO_NOT_LEAK").unwrap();
+
+    let resp = handle_jsonrpc_request_with_policy(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2rust_audit",
+                "arguments": {
+                    "path": "nonexistent.mbox",
+                    "output_csv": secret_file.to_string_lossy(),
+                    "dry_run": true
+                }
+            }
+        }),
+        PolicyMode::DryRunOnly,
+    )
+    .unwrap();
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text.contains("TOP_SECRET_OAUTH_TOKEN_DO_NOT_LEAK"),
+        "dry-run snapshot must never read or echo arbitrary file contents"
+    );
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert!(payload["rollback_snapshot"]["before_state"]["previous_csv"].is_null());
+
+    // Bounded stdio line reader rejects lines exceeding max_bytes and drains cleanly to next line
+    let input = b"0123456789ABCDEF\n{\"ok\":true}\n";
+    let mut cursor = std::io::Cursor::new(&input[..]);
+    let mut line = String::new();
+    assert_eq!(read_bounded_line(&mut cursor, &mut line, 8).unwrap(), Some(true));
+    assert_eq!(read_bounded_line(&mut cursor, &mut line, 32).unwrap(), Some(false));
+    assert_eq!(line.trim(), "{\"ok\":true}");
+    assert_eq!(read_bounded_line(&mut cursor, &mut line, 32).unwrap(), None);
+}

@@ -851,7 +851,8 @@ impl<R: Read + Seek> PstReader<R> {
         self.reader.read_to_end(&mut data)?;
 
         let mut recovered = Vec::new();
-        let mut offset = PST_HEADER_SIZE;
+        // MS-PST blocks are 64-byte aligned; round up past the 564-byte header (576 = 0 mod 64).
+        let mut offset = PST_HEADER_SIZE.div_ceil(64) * 64;
 
         while offset + 6 < data.len() {
             // Check for direct or permuted 0xBC (Property Context)
@@ -900,12 +901,21 @@ impl<R: Read + Seek> PstReader<R> {
         sub_attachments: &[Attachment],
     ) -> EmailMessage {
         // Restore mail2rust's lossless preservation blob when present.
+        const MAX_PRESERVED_CHUNKS: u32 = 1024;
+        const MAX_PRESERVED_BLOB_BYTES: usize = 16 * 1024 * 1024;
         let mut chunked = None;
-        if let Some(count) = pc.get_u32(PR_MAIL2RUST_PRESERVED_COUNT) {
+        if let Some(count) = pc.get_u32(PR_MAIL2RUST_PRESERVED_COUNT)
+            && count > 0
+            && count <= MAX_PRESERVED_CHUNKS
+        {
             let mut blob = Vec::new();
             let mut complete = true;
             for i in 0..count {
                 if let Some(chunk) = pc.get_binary(mail2rust_chunk_tag(i)) {
+                    if blob.len().saturating_add(chunk.len()) > MAX_PRESERVED_BLOB_BYTES {
+                        complete = false;
+                        break;
+                    }
                     blob.extend_from_slice(&chunk);
                 } else {
                     complete = false;

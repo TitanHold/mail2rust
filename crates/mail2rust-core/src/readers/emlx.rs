@@ -16,7 +16,7 @@ impl EmlxReader {
         let mime_len: usize = count_str.parse().map_err(|_| "Invalid EMLX: byte count not a number")?;
 
         let mime_start = newline_pos + 1;
-        let mime_end = (mime_start + mime_len).min(raw_bytes.len());
+        let mime_end = mime_start.saturating_add(mime_len).min(raw_bytes.len());
         let mime_bytes = &raw_bytes[mime_start..mime_end];
 
         let mut msg = EmlReader::parse(mime_bytes, folder_path)?;
@@ -57,5 +57,18 @@ impl EmlxReader {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_emlx_huge_byte_count_does_not_panic() {
+        let raw = format!("{}\nFrom: a@example.com\nSubject: Hi\n\nBody", usize::MAX);
+        let msg = EmlxReader::parse(raw.as_bytes(), vec!["Inbox".to_string()]).expect("parse overflowing byte count");
+        assert_eq!(msg.subject, "Hi");
+        assert_eq!(msg.body_text.trim(), "Body");
     }
 }

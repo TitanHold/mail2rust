@@ -133,25 +133,35 @@ impl PstValidator {
         };
 
         // 7. Structural B-Tree Page Verification (MS-PST BTPAGE + PAGETRAILER)
-        if !is_ansi
-            && bbt_root_offset > 0
-            && bbt_root_offset + PST_PAGE_SIZE as u64 <= file_len
-            && reader.seek(SeekFrom::Start(bbt_root_offset)).is_ok()
-        {
-            let mut page = [0u8; PST_PAGE_SIZE];
-            if reader.read_exact(&mut page).is_ok() && !PageTrailer::verify(&page, PTYPE_BBT) {
-                errors.push("Root BBT page CRC32 or PAGETRAILER verification failed".to_string());
+        if !is_ansi && bbt_root_offset > 0 {
+            if bbt_root_offset
+                .checked_add(PST_PAGE_SIZE as u64)
+                .is_some_and(|end| end <= file_len)
+            {
+                if reader.seek(SeekFrom::Start(bbt_root_offset)).is_ok() {
+                    let mut page = [0u8; PST_PAGE_SIZE];
+                    if reader.read_exact(&mut page).is_ok() && !PageTrailer::verify(&page, PTYPE_BBT) {
+                        errors.push("Root BBT page CRC32 or PAGETRAILER verification failed".to_string());
+                    }
+                }
+            } else {
+                errors.push("Root BBT page offset is out of bounds or overflows".to_string());
             }
         }
 
-        if !is_ansi
-            && nbt_root_offset > 0
-            && nbt_root_offset + PST_PAGE_SIZE as u64 <= file_len
-            && reader.seek(SeekFrom::Start(nbt_root_offset)).is_ok()
-        {
-            let mut page = [0u8; PST_PAGE_SIZE];
-            if reader.read_exact(&mut page).is_ok() && !PageTrailer::verify(&page, PTYPE_NBT) {
-                errors.push("Root NBT page CRC32 or PAGETRAILER verification failed".to_string());
+        if !is_ansi && nbt_root_offset > 0 {
+            if nbt_root_offset
+                .checked_add(PST_PAGE_SIZE as u64)
+                .is_some_and(|end| end <= file_len)
+            {
+                if reader.seek(SeekFrom::Start(nbt_root_offset)).is_ok() {
+                    let mut page = [0u8; PST_PAGE_SIZE];
+                    if reader.read_exact(&mut page).is_ok() && !PageTrailer::verify(&page, PTYPE_NBT) {
+                        errors.push("Root NBT page CRC32 or PAGETRAILER verification failed".to_string());
+                    }
+                }
+            } else {
+                errors.push("Root NBT page offset is out of bounds or overflows".to_string());
             }
         }
 
@@ -194,5 +204,31 @@ impl PstValidator {
             bbt_root_offset,
             errors,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_validator_rejects_overflowing_bbt_nbt_offsets_without_panic() {
+        let mut header = vec![0u8; PST_HEADER_SIZE];
+        header[0..4].copy_from_slice(b"!BDN");
+        header[8..10].copy_from_slice(&PST_CLIENT_MAGIC.to_le_bytes());
+        header[10..12].copy_from_slice(&PST_UNICODE_VER.to_le_bytes());
+        // Put overflowing offsets in the fallback slots (0xBC..0xC4 NBT, 0xCC..0xD4 BBT)
+        header[0xB4..0xBC].copy_from_slice(&1u64.to_le_bytes());
+        header[0xBC..0xC4].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        header[0xC4..0xCC].copy_from_slice(&2u64.to_le_bytes());
+        header[0xCC..0xD4].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        let crc = crate::weak_crc32(&header[8..479]);
+        header[4..8].copy_from_slice(&crc.to_le_bytes());
+
+        let report = PstValidator::validate(Cursor::new(header)).expect("validate should not error or panic");
+        assert!(!report.is_valid);
+        assert!(report.errors.iter().any(|e| e.contains("BBT page offset")));
+        assert!(report.errors.iter().any(|e| e.contains("NBT page offset")));
     }
 }
