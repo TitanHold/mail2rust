@@ -1674,7 +1674,9 @@ fn test_persistent_rollback_dir_cross_instance_auth_replay_tamper_and_dry_run() 
     let oversized_snap =
         RollbackSnapshot::new("mail2rust_audit", "t.csv", json!({}), "rm", true).with_snapshot_id("rb-oversized-1");
     let oversized_path = rb_dir.join("rb-oversized-1.rollback.json");
-    std::fs::write(&oversized_path, vec![b' '; MAX_ROLLBACK_FILE_BYTES + 1]).unwrap();
+    let oversized_file = std::fs::File::create(&oversized_path).unwrap();
+    oversized_file.set_len((MAX_ROLLBACK_RECEIPT_BYTES + 1) as u64).unwrap();
+    drop(oversized_file);
     let oversized_val = serde_json::to_value(&oversized_snap).unwrap();
     let oversized_res = reg_b
         .lock()
