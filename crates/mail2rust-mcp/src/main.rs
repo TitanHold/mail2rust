@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
-use mail2rust_mcp::{PolicyMode, SERVER_NAME, SERVER_VERSION, get_tools_manifest, run_stdio_server_with_policy};
+use mail2rust_mcp::{
+    PolicyMode, SERVER_NAME, SERVER_VERSION, get_tools_manifest, run_stdio_server_with_policy_and_rollback_dir,
+};
+use std::path::PathBuf;
 use std::process;
 use tracing_subscriber::EnvFilter;
 
@@ -23,6 +26,10 @@ struct Args {
     /// Allow read-only tools and dry_run=true previews of mutating tools, while rejecting all live writes (-32003)
     #[arg(long)]
     dry_run_only: bool,
+
+    /// Directory for persistent cross-process rollback snapshot authentication (optional)
+    #[arg(long, value_name = "PATH")]
+    rollback_dir: Option<PathBuf>,
 
     /// Log level filter (sent to stderr)
     #[arg(long, default_value = "warn")]
@@ -47,7 +54,7 @@ fn main() {
 
     let policy = PolicyMode::from_flags(args.allow_mutating, args.dry_run_only);
 
-    if let Err(e) = run_stdio_server_with_policy(policy) {
+    if let Err(e) = run_stdio_server_with_policy_and_rollback_dir(policy, args.rollback_dir.as_deref()) {
         eprintln!("[mail2rust-mcp error] Server exited: {}", e);
         process::exit(1);
     }
@@ -64,6 +71,7 @@ mod tests {
             PolicyMode::from_flags(default_args.allow_mutating, default_args.dry_run_only),
             PolicyMode::ReadOnlyOnly
         );
+        assert!(default_args.rollback_dir.is_none());
 
         let dry_args = Args::try_parse_from(["mail2rust-mcp", "--dry-run-only"]).unwrap();
         assert_eq!(
@@ -77,10 +85,12 @@ mod tests {
             PolicyMode::DryRunOnly
         );
 
-        let allow_args = Args::try_parse_from(["mail2rust-mcp", "--allow-mutating"]).unwrap();
+        let allow_args =
+            Args::try_parse_from(["mail2rust-mcp", "--allow-mutating", "--rollback-dir", "/tmp/m2r-rb"]).unwrap();
         assert_eq!(
             PolicyMode::from_flags(allow_args.allow_mutating, allow_args.dry_run_only),
             PolicyMode::AllowMutating
         );
+        assert_eq!(allow_args.rollback_dir, Some(PathBuf::from("/tmp/m2r-rb")));
     }
 }

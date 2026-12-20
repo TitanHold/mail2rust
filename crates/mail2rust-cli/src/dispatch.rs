@@ -12,6 +12,7 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         tools,
         allow_mutating,
         dry_run_only,
+        rollback_dir,
     } = command
     {
         if *tools {
@@ -29,7 +30,7 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .init();
 
         let policy = mail2rust_mcp::PolicyMode::from_flags(*allow_mutating, *dry_run_only);
-        mail2rust_mcp::run_stdio_server_with_policy(policy)?;
+        mail2rust_mcp::run_stdio_server_with_policy_and_rollback_dir(policy, rollback_dir.as_deref())?;
         return Ok(());
     }
 
