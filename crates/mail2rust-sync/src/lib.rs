@@ -111,7 +111,7 @@ impl CheckpointManager {
                         chk.migrated_message_ids.insert(format!("sha256:{}", rec.sha256));
                     }
                     chk.total_messages_migrated += 1;
-                    chk.total_bytes_migrated += rec.size_bytes;
+                    chk.total_bytes_migrated = chk.total_bytes_migrated.saturating_add(rec.size_bytes);
 
                     if let Some(uid) = rec.uid {
                         let mark = chk.folder_high_watermarks.entry(rec.folder).or_insert(0);
@@ -146,20 +146,23 @@ impl CheckpointManager {
             .map(|s| s.eq_ignore_ascii_case("jsonl"))
             .unwrap_or(false);
 
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pid = std::process::id();
         let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_file_name = format!(
-            "{}.tmp.{}.{}",
+            "{}.tmp.{}.{}.{}",
             path.file_name().and_then(|s| s.to_str()).unwrap_or("chk"),
             pid,
-            nanos
+            nanos,
+            seq
         );
         let tmp_path = path.with_file_name(tmp_file_name);
 
-        if is_jsonl {
-            {
-                let file = File::create(&tmp_path)?;
-                let mut writer = BufWriter::new(file);
+        let write_result: io::Result<()> = (|| {
+            let file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+            let mut writer = BufWriter::new(file);
+            if is_jsonl {
                 for mid in &checkpoint.migrated_message_ids {
                     let clean_mid = if let Some(stripped) = mid.strip_prefix("mid:") {
                         stripped.to_string()
@@ -184,19 +187,21 @@ impl CheckpointManager {
                     let line = serde_json::to_string(&rec).map_err(io::Error::other)?;
                     writeln!(writer, "{}", line)?;
                 }
-                writer.flush()?;
-                writer.get_ref().sync_all()?;
-            }
-            std::fs::rename(&tmp_path, path)?;
-        } else {
-            {
-                let file = File::create(&tmp_path)?;
-                let mut writer = BufWriter::new(file);
+            } else {
                 serde_json::to_writer_pretty(&mut writer, checkpoint).map_err(io::Error::other)?;
-                writer.flush()?;
-                writer.get_ref().sync_all()?;
             }
-            std::fs::rename(&tmp_path, path)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
 
         debug!(path = ?path, count = checkpoint.total_messages_migrated, "Saved sync checkpoint atomically");
@@ -298,11 +303,15 @@ impl CheckpointManager {
         for m in migrated {
             let key = if !m.message_id.is_empty() {
                 m.message_id.clone()
-            } else {
+            } else if !m.sha256.is_empty() {
                 m.sha256.clone()
+            } else {
+                m.id.clone()
             };
-            checkpoint.migrated_message_ids.insert(key);
-            checkpoint.total_bytes_migrated += m.size_bytes;
+            if !key.is_empty() {
+                checkpoint.migrated_message_ids.insert(key);
+            }
+            checkpoint.total_bytes_migrated = checkpoint.total_bytes_migrated.saturating_add(m.size_bytes);
             checkpoint.total_messages_migrated += 1;
 
             let folder_key = m.folder_path.join("/");
@@ -418,5 +427,22 @@ mod tests {
         CheckpointManager::mark_interrupted(&mut chk, "SIGINT signal received");
         assert_eq!(chk.status, "interrupted");
         assert_eq!(chk.interrupted_reason, Some("SIGINT signal received".to_string()));
+    }
+
+    #[test]
+    fn test_commit_run_handles_empty_mid_and_saturates_bytes() {
+        let mut m = make_test_msg("only_id");
+        m.message_id.clear();
+        m.sha256.clear();
+        m.size_bytes = usize::MAX;
+        let mut m2 = make_test_msg("second");
+        m2.size_bytes = 50;
+
+        let mut chk = CheckpointManager::new_checkpoint("src", "dst");
+        CheckpointManager::commit_run(&mut chk, &[m.clone(), m2]);
+        assert_eq!(chk.total_bytes_migrated, usize::MAX);
+        let (delta, already) = CheckpointManager::calculate_delta(&[m], &chk);
+        assert_eq!(already, 1);
+        assert!(delta.is_empty());
     }
 }

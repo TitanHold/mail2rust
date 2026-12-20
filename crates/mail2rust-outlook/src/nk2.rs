@@ -906,11 +906,16 @@ impl ActionCommand for Nk2EditCommand {
                 true,
             )
         } else if dest_existed {
-            let previous_hex = fs::metadata(&dest_path)
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
-                .and_then(|_| fs::read(&dest_path).ok())
-                .map(|bytes| crate::encode_hex(&bytes));
+            // Never read arbitrary pre-existing destination file contents into a dry-run preview snapshot.
+            let previous_hex = if dry_run {
+                None
+            } else {
+                fs::metadata(&dest_path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
+                    .and_then(|_| fs::read(&dest_path).ok())
+                    .map(|bytes| crate::encode_hex(&bytes))
+            };
             let ok = previous_hex.is_some();
             (
                 json!({
@@ -922,6 +927,11 @@ impl ActionCommand for Nk2EditCommand {
                 }),
                 if ok {
                     format!("Restore original bytes of '{}'", dest_path.display())
+                } else if dry_run {
+                    format!(
+                        "Dry-run preview did not read pre-existing destination '{}'",
+                        dest_path.display()
+                    )
                 } else {
                     format!(
                         "Pre-existing destination '{}' exceeds inline backup limit; restore manually",

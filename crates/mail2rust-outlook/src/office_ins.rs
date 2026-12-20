@@ -652,12 +652,80 @@ fn scan_appdata_office_files(ms_dir: &Path, out: &mut Vec<OfficeAddinRecord>) {
 }
 
 /// Pure-Rust PE `IMAGE_DIRECTORY_ENTRY_SECURITY` (`WIN_CERTIFICATE`) signature detector.
-/// Returns `true` if `path` is a valid PE32/PE32+ binary with a non-empty PKCS#7 Authenticode directory.
+/// Returns `true` if `path` is a valid local regular PE32/PE32+ binary with a non-empty PKCS#7 Authenticode directory.
+/// Reads only the PE headers and the 8-byte `WIN_CERTIFICATE` header (constant O(1) memory) and
+/// rejects UNC/network/device paths and non-regular files (symlinks, FIFOs, `/dev/zero`).
 pub fn check_pe_authenticode_present(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+    let raw_str = path.to_string_lossy();
+    if raw_str.trim().is_empty() || raw_str.starts_with(r"\\") || raw_str.starts_with("//") {
+        // Never follow UNC / network share / Windows device paths (prevents outbound SMB/NTLMv2 leaks).
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    check_pe_authenticode_bytes(&bytes)
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let file_len = meta.len();
+    if file_len < 0x40 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut dos_hdr = [0u8; 0x40];
+    if file.read_exact(&mut dos_hdr).is_err() || &dos_hdr[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes(dos_hdr[0x3C..0x40].try_into().unwrap()) as u64;
+    let Some(opt_off) = e_lfanew.checked_add(24) else {
+        return false;
+    };
+    if opt_off.checked_add(112).is_none_or(|end| end > file_len) {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(e_lfanew)).is_err() {
+        return false;
+    }
+    // Read PE signature (4) + COFF header (20) + optional header through security data dir (up to 152 bytes).
+    let mut nt_buf = [0u8; 24 + 152];
+    let to_read = (file_len - e_lfanew).min(nt_buf.len() as u64) as usize;
+    if to_read < 24 + 96 || file.read_exact(&mut nt_buf[..to_read]).is_err() {
+        return false;
+    }
+    if &nt_buf[0..4] != b"PE\0\0" {
+        return false;
+    }
+    let magic = u16::from_le_bytes([nt_buf[24], nt_buf[25]]);
+    let (num_rva_rel, sec_entry_rel) = match magic {
+        0x010B => (24 + 92, 24 + 96 + 4 * 8),   // PE32
+        0x020B => (24 + 108, 24 + 112 + 4 * 8), // PE32+
+        _ => return false,
+    };
+    if sec_entry_rel + 8 > to_read {
+        return false;
+    }
+    let num_rva_and_sizes = u32::from_le_bytes(nt_buf[num_rva_rel..num_rva_rel + 4].try_into().unwrap());
+    if num_rva_and_sizes <= 4 {
+        return false;
+    }
+    let file_off = u32::from_le_bytes(nt_buf[sec_entry_rel..sec_entry_rel + 4].try_into().unwrap()) as u64;
+    let cert_size = u32::from_le_bytes(nt_buf[sec_entry_rel + 4..sec_entry_rel + 8].try_into().unwrap()) as u64;
+    if file_off == 0 || cert_size <= 8 || file_off.checked_add(cert_size).is_none_or(|end| end > file_len) {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(file_off)).is_err() {
+        return false;
+    }
+    let mut cert_hdr = [0u8; 8];
+    if file.read_exact(&mut cert_hdr).is_err() {
+        return false;
+    }
+    let dw_length = u32::from_le_bytes(cert_hdr[0..4].try_into().unwrap()) as u64;
+    let w_cert_type = u16::from_le_bytes([cert_hdr[6], cert_hdr[7]]);
+    dw_length > 8 && dw_length <= cert_size && w_cert_type == 0x0002
 }
 
 pub fn check_pe_authenticode_bytes(bytes: &[u8]) -> bool {
@@ -665,17 +733,25 @@ pub fn check_pe_authenticode_bytes(bytes: &[u8]) -> bool {
         return false;
     }
     let e_lfanew = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
-    if e_lfanew + 24 + 96 > bytes.len() || &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+    let Some(opt_off) = e_lfanew.checked_add(24) else {
+        return false;
+    };
+    let Some(min_opt_end) = opt_off.checked_add(96) else {
+        return false;
+    };
+    if min_opt_end > bytes.len() || &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
         return false;
     }
-    let opt_off = e_lfanew + 24;
     let magic = u16::from_le_bytes([bytes[opt_off], bytes[opt_off + 1]]);
     let (num_rva_off, data_dir_off) = match magic {
-        0x010B => (opt_off + 92, opt_off + 96),   // PE32
-        0x020B => (opt_off + 108, opt_off + 112), // PE32+
+        0x010B => (opt_off.checked_add(92), opt_off.checked_add(96)), // PE32
+        0x020B => (opt_off.checked_add(108), opt_off.checked_add(112)), // PE32+
         _ => return false,
     };
-    if num_rva_off + 4 > bytes.len() {
+    let (Some(num_rva_off), Some(data_dir_off)) = (num_rva_off, data_dir_off) else {
+        return false;
+    };
+    if num_rva_off.checked_add(4).is_none_or(|end| end > bytes.len()) {
         return false;
     }
     let num_rva_and_sizes = u32::from_le_bytes(bytes[num_rva_off..num_rva_off + 4].try_into().unwrap());
@@ -683,13 +759,15 @@ pub fn check_pe_authenticode_bytes(bytes: &[u8]) -> bool {
         return false;
     }
     // IMAGE_DIRECTORY_ENTRY_SECURITY is index 4 (each entry is 8 bytes: VirtualAddress/FileOffset, Size)
-    let sec_entry_off = data_dir_off + 4 * 8;
-    if sec_entry_off + 8 > bytes.len() {
+    let Some(sec_entry_off) = data_dir_off.checked_add(4 * 8) else {
+        return false;
+    };
+    if sec_entry_off.checked_add(8).is_none_or(|end| end > bytes.len()) {
         return false;
     }
     let file_off = u32::from_le_bytes(bytes[sec_entry_off..sec_entry_off + 4].try_into().unwrap()) as usize;
     let cert_size = u32::from_le_bytes(bytes[sec_entry_off + 4..sec_entry_off + 8].try_into().unwrap()) as usize;
-    if file_off == 0 || cert_size <= 8 || file_off + cert_size > bytes.len() {
+    if file_off == 0 || cert_size <= 8 || file_off.checked_add(cert_size).is_none_or(|end| end > bytes.len()) {
         return false;
     }
     let dw_length = u32::from_le_bytes(bytes[file_off..file_off + 4].try_into().unwrap()) as usize;
@@ -710,10 +788,11 @@ pub fn toggle_office_addin(
         .addins
         .into_iter()
         .find(|a| {
-            a.prog_id.eq_ignore_ascii_case(prog_id)
+            matches!(a.addin_kind.as_str(), "COM" | "VSTO")
+                && a.prog_id.eq_ignore_ascii_case(prog_id)
                 && app_filter.is_none_or(|app| a.office_app.eq_ignore_ascii_case(app))
         })
-        .ok_or_else(|| OutlookError::NotFound(format!("Office add-in '{prog_id}' not found")))?;
+        .ok_or_else(|| OutlookError::NotFound(format!("Toggleable COM/VSTO Office add-in '{prog_id}' not found")))?;
 
     let (root, rel_path) = parse_registry_path(&target.registry_path)?;
     let new_behavior: u32 = if enable { 3 } else { 0 };
@@ -738,18 +817,46 @@ pub fn set_office_addin_load_behavior(
     Ok(())
 }
 
-fn parse_registry_path(full: &str) -> OutlookResult<(HiveRoot, String)> {
-    if let Some(rest) = full.strip_prefix("HKCU\\") {
-        Ok((HiveRoot::Hkcu, rest.to_string()))
-    } else if let Some(rest) = full.strip_prefix("HKLM (64-bit)\\") {
-        Ok((HiveRoot::Hklm, rest.to_string()))
-    } else if let Some(rest) = full.strip_prefix("HKLM (WOW6432Node)\\") {
-        Ok((HiveRoot::HklmWow64, rest.to_string()))
-    } else {
-        Err(OutlookError::UnsupportedFeature(format!(
-            "Cannot toggle non-Registry add-in entry: {full}"
-        )))
+fn is_allowed_office_addin_rel_path(rel_path: &str) -> bool {
+    let parts: Vec<&str> = rel_path.split('\\').collect();
+    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return false;
     }
+    // Allowed shapes:
+    //   Software\Microsoft\Office\<App>\Addins\<ProgID>           (6 segments)
+    //   Software\Microsoft\Office\<Ver>\<App>\Addins\<ProgID>     (7 segments)
+    let valid_prefix = parts.len() >= 6
+        && parts[0].eq_ignore_ascii_case("Software")
+        && parts[1].eq_ignore_ascii_case("Microsoft")
+        && parts[2].eq_ignore_ascii_case("Office");
+    if !valid_prefix {
+        return false;
+    }
+    match parts.len() {
+        6 => parts[4].eq_ignore_ascii_case("Addins"),
+        7 => parts[5].eq_ignore_ascii_case("Addins"),
+        _ => false,
+    }
+}
+
+fn parse_registry_path(full: &str) -> OutlookResult<(HiveRoot, String)> {
+    let (root, rest) = if let Some(rest) = full.strip_prefix("HKCU\\") {
+        (HiveRoot::Hkcu, rest)
+    } else if let Some(rest) = full.strip_prefix("HKLM (64-bit)\\") {
+        (HiveRoot::Hklm, rest)
+    } else if let Some(rest) = full.strip_prefix("HKLM (WOW6432Node)\\") {
+        (HiveRoot::HklmWow64, rest)
+    } else {
+        return Err(OutlookError::UnsupportedFeature(format!(
+            "Cannot toggle non-Registry add-in entry: {full}"
+        )));
+    };
+    if !is_allowed_office_addin_rel_path(rest) {
+        return Err(OutlookError::UnsupportedFeature(format!(
+            "Registry path is outside allowed Office Addins scope: {full}"
+        )));
+    }
+    Ok((root, rest.to_string()))
 }
 
 pub fn default_appdata_microsoft_dir() -> Option<PathBuf> {

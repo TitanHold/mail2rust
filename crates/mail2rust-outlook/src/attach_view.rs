@@ -187,39 +187,46 @@ pub fn extract_attachments_to_dir(records: &[AttachmentRecord], dest_dir: &Path)
     let mut total_bytes = 0u64;
 
     for (idx, rec) in records.iter().enumerate() {
+        use std::io::Write;
         let safe = sanitize_filename(&rec.attachment_name, 180);
         let sha256 = guap_export::sha256_hex(&rec.data);
         let sha512 = guap_export::sha512_hex(&rec.data);
         let hash_pfx = &sha256[..sha256.len().min(8)];
 
-        let candidate_name = if !dest_dir.join(&safe).exists() && used_names.insert(safe.to_ascii_lowercase()) {
-            safe
-        } else {
-            let p = Path::new(&safe);
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("attachment");
-            let ext_suffix = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .map(|ext| format!(".{ext}"))
-                .unwrap_or_default();
-            let base_dedup = format!("{stem}_{hash_pfx}{ext_suffix}");
-            if !dest_dir.join(&base_dedup).exists() && used_names.insert(base_dedup.to_ascii_lowercase()) {
-                base_dedup
-            } else {
-                let mut counter = 2usize;
-                loop {
-                    let numbered = format!("{stem}_{hash_pfx}_{counter}{ext_suffix}");
-                    if !dest_dir.join(&numbered).exists() && used_names.insert(numbered.to_ascii_lowercase()) {
-                        break numbered;
-                    }
-                    counter += 1;
-                }
+        let p = Path::new(&safe);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("attachment");
+        let ext_suffix = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|ext| format!(".{ext}"))
+            .unwrap_or_default();
+
+        // Atomically create a brand-new file with `create_new(true)` so pre-existing files
+        // or dangling symlinks inside `dest_dir` are never followed or overwritten.
+        let mut attempt = 0usize;
+        let (out_path, mut file) = loop {
+            let candidate_name = match attempt {
+                0 => safe.clone(),
+                1 => format!("{stem}_{hash_pfx}{ext_suffix}"),
+                n => format!("{stem}_{hash_pfx}_{n}{ext_suffix}"),
+            };
+            attempt += 1;
+            if !used_names.insert(candidate_name.to_ascii_lowercase()) {
+                continue;
+            }
+            let candidate_path = dest_dir.join(&candidate_name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate_path)
+            {
+                Ok(f) => break (candidate_path, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(OutlookError::Io(e)),
             }
         };
-
-        let out_path = dest_dir.join(&candidate_name);
-        fs::write(&out_path, &rec.data)?;
+        file.write_all(&rec.data)?;
         let sz = rec.data.len() as u64;
         total_bytes += sz;
 
@@ -268,7 +275,13 @@ pub fn strip_attachments_from_source(
     }
 
     let names: HashSet<String> = records.iter().map(|r| r.attachment_name.to_ascii_lowercase()).collect();
-    if names.is_empty() && source == dest {
+    if names.is_empty() {
+        // When a filter matches 0 attachments, never pass an empty set into strip_* helpers
+        // (which treat empty as "strip all"). Copy source unchanged if dest differs.
+        if source != dest {
+            let raw = fs::read(source)?;
+            crate::write_file_atomic(&dest, &raw)?;
+        }
         return Ok((dest, 0));
     }
 
@@ -481,11 +494,12 @@ impl ActionCommand for OutlookAttachExtractCommand {
         let dir_existed = dest_path.exists();
         let manifest_path = dest_path.join("custody_manifest.json");
         let manifest_existed = manifest_path.exists();
-        let previous_manifest = if manifest_existed {
+        let previous_manifest = if !dry_run && manifest_existed {
             fs::read_to_string(&manifest_path).ok()
         } else {
             None
         };
+        // Never read arbitrary pre-existing file contents into a dry-run preview snapshot.
         let restorable = !manifest_existed || previous_manifest.is_some();
 
         if dry_run {
@@ -602,7 +616,7 @@ impl ActionCommand for OutlookAttachExtractCommand {
             }
             if manifest_existed {
                 if let Some(prev) = previous_manifest {
-                    fs::write(&manifest_path_str, prev).map_err(|e| {
+                    crate::write_file_atomic(&manifest_path_str, prev.as_bytes()).map_err(|e| {
                         McpToolError::ExecutionFailed(format!("failed restoring custody_manifest.json: {e}"))
                     })?;
                 }
@@ -704,7 +718,8 @@ impl ActionCommand for OutlookAttachStripCommand {
         } else {
             None
         };
-        let previous_hex = if !in_place_active && dest_existed {
+        // Never read arbitrary pre-existing destination file contents into a dry-run preview snapshot.
+        let previous_hex = if !dry_run && !in_place_active && dest_existed {
             fs::metadata(&resolved_dest)
                 .ok()
                 .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)

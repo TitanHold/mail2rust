@@ -243,28 +243,59 @@ impl EmlExporter {
         format!("{}_{}.eml", date_prefix, truncated)
     }
 
-    fn write_synthetic_mime<W: Write>(writer: &mut W, msg: &EmailMessage) -> io::Result<()> {
-        writeln!(writer, "From: {} <{}>", msg.from.name, msg.from.email)?;
-        for to in &msg.to {
-            writeln!(writer, "To: {} <{}>", to.name, to.email)?;
+    fn sanitize_header_value(raw: &str) -> String {
+        raw.chars()
+            .map(|c| if matches!(c, '\r' | '\n' | '\0') { ' ' } else { c })
+            .collect()
+    }
+
+    fn choose_safe_boundary(text: &str, html: &str) -> String {
+        let mut counter: u64 = 0;
+        loop {
+            let candidate = if counter == 0 {
+                "mail2rust-alternative".to_string()
+            } else {
+                format!("mail2rust-alternative-{counter:016x}")
+            };
+            if !text.contains(&candidate) && !html.contains(&candidate) {
+                return candidate;
+            }
+            counter = counter.wrapping_add(1);
         }
-        writeln!(writer, "Subject: {}", msg.subject)?;
+    }
+
+    fn write_synthetic_mime<W: Write>(writer: &mut W, msg: &EmailMessage) -> io::Result<()> {
+        writeln!(
+            writer,
+            "From: {} <{}>",
+            Self::sanitize_header_value(&msg.from.name),
+            Self::sanitize_header_value(&msg.from.email)
+        )?;
+        for to in &msg.to {
+            writeln!(
+                writer,
+                "To: {} <{}>",
+                Self::sanitize_header_value(&to.name),
+                Self::sanitize_header_value(&to.email)
+            )?;
+        }
+        writeln!(writer, "Subject: {}", Self::sanitize_header_value(&msg.subject))?;
         writeln!(writer, "Date: {}", msg.date.to_rfc2822())?;
-        writeln!(writer, "Message-ID: {}", msg.message_id)?;
+        writeln!(writer, "Message-ID: {}", Self::sanitize_header_value(&msg.message_id))?;
         writeln!(writer, "MIME-Version: 1.0")?;
         if let Some(ref html) = msg.body_html {
-            const BOUNDARY: &str = "mail2rust-alternative";
-            writeln!(writer, "Content-Type: multipart/alternative; boundary=\"{}\"", BOUNDARY)?;
+            let boundary = Self::choose_safe_boundary(&msg.body_text, html);
+            writeln!(writer, "Content-Type: multipart/alternative; boundary=\"{}\"", boundary)?;
             writeln!(writer)?;
-            writeln!(writer, "--{}", BOUNDARY)?;
+            writeln!(writer, "--{}", boundary)?;
             writeln!(writer, "Content-Type: text/plain; charset=utf-8")?;
             writeln!(writer)?;
             writeln!(writer, "{}", msg.body_text)?;
-            writeln!(writer, "--{}", BOUNDARY)?;
+            writeln!(writer, "--{}", boundary)?;
             writeln!(writer, "Content-Type: text/html; charset=utf-8")?;
             writeln!(writer)?;
             writeln!(writer, "{}", html)?;
-            writeln!(writer, "--{}--", BOUNDARY)?;
+            writeln!(writer, "--{}--", boundary)?;
         } else {
             writeln!(writer, "Content-Type: text/plain; charset=utf-8")?;
             writeln!(writer)?;
@@ -416,5 +447,22 @@ mod tests {
         assert!(manifest_content.contains("RE: 100 Corporate Blvd"));
         assert!(manifest_content.contains("EXHIBIT_A"));
         assert!(manifest_content.contains("CORPORATE"));
+    }
+
+    #[test]
+    fn test_synthetic_mime_blocks_header_and_boundary_injection() {
+        let dir = tempdir().unwrap();
+        let mut exporter = EmlExporter::new(dir.path(), EmlLayout::Flat);
+        let mut msg = make_test_msg("Hello\r\nBcc: attacker@evil.com", &["Inbox"]);
+        msg.raw_mime.clear();
+        msg.body_text = "Normal\n--mail2rust-alternative\nContent-Type: text/html\n\n<b>spoof</b>".to_string();
+        msg.body_html = Some("<p>Real HTML</p>".to_string());
+
+        let path = exporter.export_message(&msg).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("\nBcc: attacker@evil.com"));
+        assert!(!raw.contains("\r\nBcc: attacker@evil.com"));
+        assert!(!raw.contains("boundary=\"mail2rust-alternative\""));
+        assert!(raw.contains("boundary=\"mail2rust-alternative-"));
     }
 }

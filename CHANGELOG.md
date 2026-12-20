@@ -3,7 +3,7 @@
 All notable changes to `mail2rust` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY.M.D+<h4 >`).
+and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `YYYY.M.D+<h4>`).
 
 ## [Unreleased]
 
@@ -12,7 +12,7 @@ and releases follow **GUAP Policy G10** (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemV
   - Advertises `capabilities.experimental.guapRollback = true` in `initialize` while preserving the exact 15-tool surface (`8` read-only + `7` mutating).
   - Enforces `-32003` policy refusals before `-32602` `validate_against_schema` validation across both legacy tools and `guap-mcp` Outlook/Office tools, aligns legacy schemas with injected `dry_run` / `confirm_destructive` properties (`ensure_legacy_schema_properties`), and enforces positive-integer / overflow checks on `mail2rust_split` `max_volume_mb`.
   - Emits `RollbackSnapshot` payloads and handles `guap/rollback` compensating restores for `mail2rust_nk2_edit` (`.bak` for in-place edits; `8 MiB` inline backup or file cleanup for copies), `mail2rust_outlook_attach_extract` (extracted file & empty dir cleanup), `mail2rust_outlook_attach_strip` (`.msg.bak`/`.pst.bak` for in-place strips, `8 MiB` backup/cleanup for copies, `no_op` awareness), `mail2rust_office_addins_toggle` (exact prior `LoadBehavior` `DWORD` restore via `set_office_addin_load_behavior`), and `mail2rust_convert` / `mail2rust_split` / `mail2rust_merge` / `mail2rust_audit` output cleanup.
-- **Automated Security Scanning, Policy G10 Releases & MCP Policy Hardening**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments, and enforced default `ReadOnlyOnly` (`-32003`) / `--dry-run-only` / `--allow-mutating` + `confirm_destructive` policy gates across all 15 MCP tools (`8` read-only + `7` mutating).
+- **Automated Security Scanning, Policy G10 Releases & MCP Policy Hardening**: Added `.github/workflows/codeql.yml` (CodeQL static analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), standardized workspace MSRV to Rust `1.89`, aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4>`) tags with protected `release-approval` environments, and enforced default `ReadOnlyOnly` (`-32003`) / `--dry-run-only` / `--allow-mutating` + `confirm_destructive` policy gates across all 15 MCP tools (`8` read-only + `7` mutating).
 
 ### Fixed
 - **MS-PST Header, Weak CRC-32, `0x7C` Tables & ANSI/Unicode Reader (`mail2rust-pst`)**:

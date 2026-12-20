@@ -1151,12 +1151,8 @@ fn build_legacy_dry_run_snapshot(tool_name: &str, arguments: &Value) -> Rollback
             let csv_path = Path::new(csv_str);
             let csv_existed = !csv_str.is_empty() && csv_path.exists();
             let parent_existed = csv_path.parent().is_none_or(|p| p.as_os_str().is_empty() || p.exists());
-            let previous_csv = if csv_existed {
-                std::fs::read_to_string(csv_path).ok()
-            } else {
-                None
-            };
-            let restorable = !csv_existed || previous_csv.is_some();
+            // Never read arbitrary local file contents into a dry-run preview snapshot.
+            let restorable = !csv_existed;
             RollbackSnapshot::new(
                 tool_name,
                 csv_str,
@@ -1164,7 +1160,7 @@ fn build_legacy_dry_run_snapshot(tool_name: &str, arguments: &Value) -> Rollback
                     "output_csv": csv_str,
                     "csv_existed": csv_existed,
                     "parent_existed": parent_existed,
-                    "previous_csv": previous_csv,
+                    "previous_csv": Value::Null,
                 }),
                 format!("Restore or remove audit CSV '{csv_str}'"),
                 restorable,
@@ -1960,6 +1956,39 @@ pub fn run_stdio_server() -> Result<(), Box<dyn std::error::Error>> {
     run_stdio_server_with_policy(PolicyMode::ReadOnlyOnly)
 }
 
+/// Maximum allowed JSON-RPC request line length over stdio (16 MiB) to prevent OOM DoS.
+const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String, max_bytes: usize) -> std::io::Result<Option<bool>> {
+    use std::io::Read;
+    out.clear();
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        // Drain the rest of the oversized line without retaining it in memory.
+        let mut discard = Vec::new();
+        loop {
+            discard.clear();
+            let drained = reader.by_ref().take(65_536).read_until(b'\n', &mut discard)?;
+            if drained == 0 || discard.ends_with(b"\n") {
+                break;
+            }
+        }
+        return Ok(Some(true));
+    }
+    if buf.len() > max_bytes {
+        return Ok(Some(true));
+    }
+    *out = String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(false))
+}
+
 /// Runs the stdio JSON-RPC server loop with explicit `PolicyMode` (`ReadOnlyOnly`, `DryRunOnly`, or `AllowMutating`).
 pub fn run_stdio_server_with_policy(policy: PolicyMode) -> Result<(), Box<dyn std::error::Error>> {
     let stdin = std::io::stdin();
@@ -1968,7 +1997,24 @@ pub fn run_stdio_server_with_policy(policy: PolicyMode) -> Result<(), Box<dyn st
     let mut writer = stdout.lock();
 
     let mut line = String::new();
-    while reader.read_line(&mut line)? > 0 {
+    while let Some(oversized) = read_bounded_line(&mut reader, &mut line, MAX_RPC_LINE_BYTES)? {
+        if oversized {
+            error!(
+                max_bytes = MAX_RPC_LINE_BYTES,
+                "Rejected oversized JSON-RPC request line"
+            );
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": format!("Invalid Request: line exceeds {MAX_RPC_LINE_BYTES} byte limit")
+                }
+            });
+            writeln!(writer, "{}", serde_json::to_string(&err_resp)?)?;
+            writer.flush()?;
+            continue;
+        }
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             match serde_json::from_str::<Value>(trimmed) {
@@ -1994,7 +2040,6 @@ pub fn run_stdio_server_with_policy(policy: PolicyMode) -> Result<(), Box<dyn st
                 }
             }
         }
-        line.clear();
     }
 
     Ok(())

@@ -91,7 +91,7 @@ impl ForensicEngine {
         target_container: &str,
         bates_range: BatesRange,
     ) -> ForensicManifest {
-        let total_size_bytes = messages.iter().map(|m| m.size_bytes).sum();
+        let total_size_bytes = messages.iter().fold(0usize, |acc, m| acc.saturating_add(m.size_bytes));
         let root_sha256 = Self::compute_root_hash(messages);
 
         ForensicManifest {
@@ -128,6 +128,8 @@ impl ForensicEngine {
             let safe_msgid = neutralize_csv_quoted_field(&m.message_id);
             let safe_subj = neutralize_csv_quoted_field(&m.subject);
             let safe_sender = neutralize_csv_quoted_field(&m.from.email);
+            let safe_sha256 = neutralize_csv_quoted_field(&m.sha256);
+            let safe_md5 = neutralize_csv_quoted_field(&m.md5);
             let folder_joined = m.folder_path.join("/");
             let safe_folder = neutralize_csv_quoted_field(&folder_joined);
             writeln!(
@@ -138,8 +140,8 @@ impl ForensicEngine {
                 safe_subj,
                 safe_sender,
                 m.date.to_rfc3339(),
-                m.sha256,
-                m.md5,
+                safe_sha256,
+                safe_md5,
                 m.size_bytes,
                 safe_folder,
                 m.legal_hold
@@ -154,13 +156,13 @@ impl ForensicEngine {
 
 fn neutralize_csv_quoted_field(raw: &str) -> String {
     let single_line = raw.replace(['\r', '\n'], " ");
-    let neutralized = if single_line.starts_with(['=', '+', '-', '@', '\t'])
-        || single_line.trim_start_matches(' ').starts_with(['=', '+', '-', '@'])
-    {
-        format!("'{single_line}")
-    } else {
-        single_line
-    };
+    let trimmed = single_line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let neutralized =
+        if single_line.starts_with(['=', '+', '-', '@', '\t']) || trimmed.starts_with(['=', '+', '-', '@']) {
+            format!("'{single_line}")
+        } else {
+            single_line
+        };
     neutralized.replace('"', "\"\"")
 }
 
@@ -293,5 +295,61 @@ mod tests {
         assert!(content.contains("\"'=cmd|' /C calc'!A0\""));
         assert!(content.contains("\"'@formula@example.com\""));
         assert!(content.contains("\"'+Inbox\""));
+    }
+
+    #[test]
+    fn test_export_manifest_csv_neutralizes_hashes_and_space_tab_prefix() {
+        let mut msg = EmailMessage {
+            id: "1".to_string(),
+            message_id: "<m1@test>".to_string(),
+            conversation_id: "c1".to_string(),
+            folder_path: vec!["Inbox".to_string()],
+            subject: " \t=cmd|' /C calc'!A0".to_string(),
+            from: EmailAddress::new("User", "u@example.com"),
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            date: Utc::now(),
+            size_bytes: usize::MAX,
+            body_text: "Body".to_string(),
+            body_html: None,
+            raw_mime: vec![],
+            attachments: vec![],
+            mapi_properties: vec![],
+            flags: MessageFlags::default(),
+            importance: Importance::Normal,
+            sha256: "\",=HYPERLINK(\"http://evil\")\r\nforged".to_string(),
+            md5: "=SUM(1,2)".to_string(),
+            bates_number: None,
+            legal_hold: false,
+            source_format: "test".to_string(),
+        };
+        let mut msg2 = msg.clone();
+        msg2.size_bytes = 10;
+        let manifest = ForensicEngine::generate_manifest(
+            &[msg.clone(), msg2],
+            "CASE",
+            "EX",
+            "src",
+            "dst",
+            BatesRange {
+                start: "A-1".to_string(),
+                end: "A-2".to_string(),
+            },
+        );
+        assert_eq!(manifest.total_size_bytes, usize::MAX);
+
+        msg.sha256 = "=cmd|'/C calc'!A0".to_string();
+        let temp_csv = std::env::temp_dir().join(format!(
+            "test_manifest_hash_cwe1236_{}.csv",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        ForensicEngine::export_manifest_csv(&[msg], &temp_csv).expect("CSV export failed");
+        let content = std::fs::read_to_string(&temp_csv).expect("Failed to read CSV");
+        let _ = std::fs::remove_file(temp_csv);
+        assert!(content.contains("\"' \t=cmd|' /C calc'!A0\""));
+        assert!(content.contains("\"'=cmd|'/C calc'!A0\""));
+        assert!(content.contains("\"'=SUM(1,2)\""));
+        assert_eq!(content.lines().count(), 2);
     }
 }

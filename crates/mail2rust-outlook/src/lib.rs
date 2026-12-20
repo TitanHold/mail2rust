@@ -1270,4 +1270,120 @@ mod tests {
             .collect();
         assert!(dir_tmps.is_empty(), "temp file must be cleaned on error: {dir_tmps:?}");
     }
+
+    #[test]
+    fn strip_attachments_zero_match_filter_with_different_dest_preserves_all_attachments() {
+        let dir = tempdir().unwrap();
+        let fx = generate_all_outlook_fixtures(dir.path()).unwrap();
+        let orig_pst_attachments = collect_attachments(&fx.pst_path, &AttachmentFilter::default()).unwrap();
+        assert!(!orig_pst_attachments.is_empty());
+
+        let out_pst = dir.path().join("unchanged.pst");
+        let zero_match = AttachmentFilter {
+            extensions: vec!["nonexistent_ext_xyz".to_string()],
+            ..Default::default()
+        };
+        let (dest, removed) = strip_attachments_from_source(&fx.pst_path, Some(&out_pst), &zero_match, false, false)
+            .expect("zero-match strip should succeed");
+        assert_eq!(dest, out_pst);
+        assert_eq!(removed, 0);
+        let after_pst_attachments = collect_attachments(&out_pst, &AttachmentFilter::default()).unwrap();
+        assert_eq!(after_pst_attachments.len(), orig_pst_attachments.len());
+
+        let orig_msg_attachments = collect_attachments(&fx.msg_path, &AttachmentFilter::default()).unwrap();
+        assert!(!orig_msg_attachments.is_empty());
+        let out_msg = dir.path().join("unchanged.msg");
+        let (_, removed_msg) = strip_attachments_from_source(&fx.msg_path, Some(&out_msg), &zero_match, false, false)
+            .expect("zero-match msg strip should succeed");
+        assert_eq!(removed_msg, 0);
+        let after_msg_attachments = collect_attachments(&out_msg, &AttachmentFilter::default()).unwrap();
+        assert_eq!(after_msg_attachments.len(), orig_msg_attachments.len());
+    }
+
+    #[test]
+    fn office_addins_pe_reader_blocks_unc_and_toggle_enforces_scope() {
+        let dir = tempdir().unwrap();
+        let fx = generate_all_outlook_fixtures(dir.path()).unwrap();
+        // Verify check_pe_authenticode_present detects local regular signed PE with O(1) header reads
+        assert!(check_pe_authenticode_present(&fx.signed_dll_path));
+        assert!(!check_pe_authenticode_present(&fx.unsigned_dll_path));
+        // Verify check_pe_authenticode_present refuses UNC/network paths
+        assert!(!check_pe_authenticode_present(Path::new(r"\\127.0.0.1\share\evil.dll")));
+        assert!(!check_pe_authenticode_present(Path::new("//127.0.0.1/share/evil.dll")));
+
+        // Verify set_office_addin_load_behavior rejects arbitrary non-Addins registry paths
+        let mock = MockRegistryBackend::default();
+        let err = set_office_addin_load_behavior(&mock, r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", 3, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("outside allowed Office Addins scope"));
+
+        // Verify toggle_office_addin refuses non-COM/VSTO Excel Options entries
+        let mut vals = std::collections::BTreeMap::new();
+        vals.insert("OPEN".to_string(), RegValue::String(r"C:\Addins\sheet.xll".to_string()));
+        mock.insert_key(HiveRoot::Hkcu, r"Software\Microsoft\Office\16.0\Excel\Options", vals);
+        let err = toggle_office_addin(&mock, "OPEN", Some("Excel"), false, false).unwrap_err();
+        assert!(err.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn outlook_dry_run_previews_do_not_leak_preexisting_target_contents() {
+        let dir = tempdir().unwrap();
+        let fx = generate_all_outlook_fixtures(dir.path()).unwrap();
+        let secret_text = "TOP_SECRET_OUTLOOK_DRY_RUN_SENTINEL";
+
+        let extract_dir = dir.path().join("extract_existing");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        std::fs::write(extract_dir.join("custody_manifest.json"), secret_text).unwrap();
+        let existing_strip = dir.path().join("existing_strip.pst");
+        std::fs::write(&existing_strip, secret_text).unwrap();
+        let existing_nk2 = dir.path().join("existing.nk2");
+        std::fs::write(&existing_nk2, secret_text).unwrap();
+
+        let mut dry_reg = McpServerRegistry::new(PolicyMode::DryRunOnly);
+        register_outlook_mcp_commands(&mut dry_reg);
+
+        let extract_resp = dry_reg
+            .dispatch(
+                "mail2rust_outlook_attach_extract",
+                &json!({
+                    "source": fx.pst_path.to_string_lossy(),
+                    "extract_dir": extract_dir.to_string_lossy(),
+                    "dry_run": true
+                }),
+            )
+            .unwrap();
+        assert!(!extract_resp.to_string().contains(secret_text));
+        assert!(extract_resp["rollback_snapshot"]["before_state"]["previous_manifest"].is_null());
+        assert_eq!(extract_resp["rollback_snapshot"]["restorable"], false);
+
+        let strip_resp = dry_reg
+            .dispatch(
+                "mail2rust_outlook_attach_strip",
+                &json!({
+                    "source": fx.pst_path.to_string_lossy(),
+                    "output": existing_strip.to_string_lossy(),
+                    "dry_run": true
+                }),
+            )
+            .unwrap();
+        let secret_hex = encode_hex(secret_text.as_bytes());
+        assert!(!strip_resp.to_string().contains(&secret_hex));
+        assert!(strip_resp["rollback_snapshot"]["before_state"]["previous_hex"].is_null());
+        assert_eq!(strip_resp["rollback_snapshot"]["restorable"], false);
+
+        let nk2_resp = dry_reg
+            .dispatch(
+                "mail2rust_nk2_edit",
+                &json!({
+                    "path": fx.nk2_path.to_string_lossy(),
+                    "output": existing_nk2.to_string_lossy(),
+                    "dedup": true,
+                    "dry_run": true
+                }),
+            )
+            .unwrap();
+        assert!(!nk2_resp.to_string().contains(&secret_hex));
+        assert!(nk2_resp["rollback_snapshot"]["before_state"]["previous_hex"].is_null());
+        assert_eq!(nk2_resp["rollback_snapshot"]["restorable"], false);
+    }
 }

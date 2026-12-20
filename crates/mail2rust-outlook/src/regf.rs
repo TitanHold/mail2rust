@@ -130,6 +130,9 @@ impl RegfHive {
 }
 
 pub fn compute_regf_checksum(header_4096: &[u8]) -> u32 {
+    if header_4096.len() < 0x1FC {
+        return 0;
+    }
     let mut x = 0u32;
     for chunk in header_4096[0..0x1FC].as_chunks::<4>().0 {
         x ^= u32::from_le_bytes(*chunk);
@@ -148,23 +151,33 @@ fn read_cell_payload(bins: &[u8], rel_off: u32) -> OutlookResult<&[u8]> {
         return Err(OutlookError::CorruptStructure("Null regf cell offset".to_string()));
     }
     let off = rel_off as usize;
-    if off + 4 > bins.len() {
+    let Some(hdr_end) = off.checked_add(4) else {
+        return Err(OutlookError::CorruptStructure(format!(
+            "regf cell offset 0x{off:x} overflows"
+        )));
+    };
+    if hdr_end > bins.len() {
         return Err(OutlookError::CorruptStructure(format!(
             "regf cell offset 0x{off:x} out of bounds"
         )));
     }
-    let size_raw = i32::from_le_bytes(bins[off..off + 4].try_into().unwrap());
+    let size_raw = i32::from_le_bytes(bins[off..hdr_end].try_into().unwrap());
     let size = if size_raw < 0 {
         size_raw.unsigned_abs() as usize
     } else {
         size_raw as usize
     };
-    if size < 4 || off + size > bins.len() {
+    let Some(cell_end) = off.checked_add(size) else {
+        return Err(OutlookError::CorruptStructure(format!(
+            "Invalid regf cell size {size} at 0x{off:x}"
+        )));
+    };
+    if size < 4 || cell_end > bins.len() {
         return Err(OutlookError::CorruptStructure(format!(
             "Invalid regf cell size {size} at 0x{off:x}"
         )));
     }
-    Ok(&bins[off + 4..off + size])
+    Ok(&bins[hdr_end..cell_end])
 }
 
 fn parse_nk_cell(
@@ -207,15 +220,21 @@ fn parse_nk_cell(
     } else {
         decode_utf16le(&payload[0x4C..0x4C + name_len])
     };
+    let nk_cost = name.len().saturating_add(64);
+    *remaining_value_bytes = remaining_value_bytes.saturating_sub(nk_cost);
 
     let mut values = BTreeMap::new();
     if num_values > 0
+        && *remaining_value_bytes > 0
         && value_list_off != NIL_OFFSET
         && let Ok(vlist_payload) = read_cell_payload(bins, value_list_off)
     {
         let max_vals = (vlist_payload.len() / 4).min(num_values);
         let mut seen_vk = HashSet::new();
         for i in 0..max_vals {
+            if *remaining_value_bytes == 0 {
+                break;
+            }
             let vk_off = u32::from_le_bytes(vlist_payload[i * 4..i * 4 + 4].try_into().unwrap());
             if !seen_vk.insert(vk_off) {
                 continue;
@@ -227,11 +246,14 @@ fn parse_nk_cell(
     }
 
     let mut subkeys = BTreeMap::new();
-    if num_subkeys > 0 && subkey_list_off != NIL_OFFSET {
+    if num_subkeys > 0 && *remaining_value_bytes > 0 && subkey_list_off != NIL_OFFSET {
         let mut child_offsets = Vec::new();
         let mut visited_lists = HashSet::new();
         collect_subkey_offsets(bins, subkey_list_off, &mut child_offsets, &mut visited_lists, 0)?;
         for child_off in child_offsets {
+            if *remaining_value_bytes == 0 {
+                break;
+            }
             let child_node = parse_nk_cell(bins, child_off, visited, remaining_value_bytes, depth + 1)?;
             subkeys.insert(child_node.name.clone(), child_node);
         }
@@ -326,6 +348,17 @@ fn parse_vk_cell(bins: &[u8], vk_off: u32, remaining_value_bytes: &mut usize) ->
         String::new()
     };
 
+    // Charge vk name + per-entry metadata overhead against the global hive memory budget
+    // so aliased value_list_off cells with large/zero-data vk names cannot amplify RAM past the cap.
+    let vk_overhead = name.len().saturating_add(64);
+    if vk_overhead > *remaining_value_bytes {
+        *remaining_value_bytes = 0;
+        return Err(OutlookError::CorruptStructure(
+            "regf hive decoded memory budget exhausted".to_string(),
+        ));
+    }
+    *remaining_value_bytes -= vk_overhead;
+
     let is_inline = (data_len_raw & 0x8000_0000) != 0;
     let data_len = (data_len_raw & 0x7FFF_FFFF) as usize;
 
@@ -337,7 +370,8 @@ fn parse_vk_cell(bins: &[u8], vk_off: u32, remaining_value_bytes: &mut usize) ->
         payload[0x08..0x08 + take].to_vec()
     } else if data_off_or_inline != NIL_OFFSET {
         let cell = read_cell_payload(bins, data_off_or_inline)?;
-        if cell.len() >= 8 && &cell[0..2] == b"db" {
+        // Windows regf only uses Big-Data ("db") cells when value data length exceeds 16,344 bytes.
+        if data_len > 16_344 && cell.len() >= 8 && &cell[0..2] == b"db" {
             read_db_big_data(bins, cell, data_len, remaining_value_bytes)?
         } else {
             let take = data_len
@@ -765,5 +799,81 @@ mod tests {
             RegValue::Binary(b) => assert_eq!(b.len(), 16_344, "aliased segment must only be read once"),
             other => panic!("expected Binary, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn regf_small_binary_value_starting_with_db_is_not_misidentified_as_big_data() {
+        let mut bins = vec![0u8; 32];
+        let payload = b"db\x01\x00\xff\xff\xff\xffrest";
+        let data_off = alloc_regf_cell(&mut bins, payload);
+
+        let vname = b"DbPrefix";
+        let mut vk = vec![0u8; 0x14 + vname.len()];
+        vk[0..2].copy_from_slice(b"vk");
+        vk[0x02..0x04].copy_from_slice(&(vname.len() as u16).to_le_bytes());
+        vk[0x04..0x08].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        vk[0x08..0x0C].copy_from_slice(&data_off.to_le_bytes());
+        vk[0x0C..0x10].copy_from_slice(&3u32.to_le_bytes()); // REG_BINARY
+        vk[0x10..0x12].copy_from_slice(&0x0001u16.to_le_bytes());
+        vk[0x14..].copy_from_slice(vname);
+        let vk_off = alloc_regf_cell(&mut bins, &vk);
+
+        let vlist_off = alloc_regf_cell(&mut bins, &vk_off.to_le_bytes());
+        let root_nk = build_nk_payload("ROOT", 0, NIL_OFFSET, 1, vlist_off);
+        let root_off = alloc_regf_cell(&mut bins, &root_nk);
+        let raw = wrap_regf_bins(bins, root_off);
+
+        let hive = RegfHive::parse(&raw).unwrap();
+        assert_eq!(
+            hive.root.get_value_ci("DbPrefix"),
+            Some(&RegValue::Binary(payload.to_vec()))
+        );
+    }
+
+    #[test]
+    fn regf_aliased_value_list_large_vk_names_are_bounded_by_hive_budget() {
+        let mut bins = vec![0u8; 32];
+        // One 32 KiB CP1252 vk name (0x80 -> '€', 3 bytes UTF-8 => ~96 KiB decoded name) with data_len = 0
+        let vname = vec![0x80u8; 32_000];
+        let mut vk = vec![0u8; 0x14 + vname.len()];
+        vk[0..2].copy_from_slice(b"vk");
+        vk[0x02..0x04].copy_from_slice(&(vname.len() as u16).to_le_bytes());
+        vk[0x04..0x08].copy_from_slice(&0u32.to_le_bytes());
+        vk[0x08..0x0C].copy_from_slice(&0u32.to_le_bytes());
+        vk[0x0C..0x10].copy_from_slice(&3u32.to_le_bytes());
+        vk[0x10..0x12].copy_from_slice(&0x0001u16.to_le_bytes());
+        vk[0x14..].copy_from_slice(&vname);
+        let vk_off = alloc_regf_cell(&mut bins, &vk);
+
+        let vlist_off = alloc_regf_cell(&mut bins, &vk_off.to_le_bytes());
+        // 1,000 child nk cells all sharing the same value_list_off (~96 MiB if vk names are unaccounted)
+        let mut child_offs = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let child_nk = build_nk_payload(&format!("K{i}"), 0, NIL_OFFSET, 1, vlist_off);
+            child_offs.push(alloc_regf_cell(&mut bins, &child_nk));
+        }
+        let mut li = Vec::with_capacity(4 + child_offs.len() * 4);
+        li.extend_from_slice(b"li");
+        li.extend_from_slice(&(child_offs.len() as u16).to_le_bytes());
+        for off in &child_offs {
+            li.extend_from_slice(&off.to_le_bytes());
+        }
+        let li_off = alloc_regf_cell(&mut bins, &li);
+        let root_nk = build_nk_payload("ROOT", child_offs.len() as u32, li_off, 0, NIL_OFFSET);
+        let root_off = alloc_regf_cell(&mut bins, &root_nk);
+        let raw = wrap_regf_bins(bins, root_off);
+
+        let hive = RegfHive::parse(&raw).unwrap();
+        let total_name_bytes: usize = hive
+            .root
+            .subkeys
+            .values()
+            .flat_map(|k| k.values.keys())
+            .map(String::len)
+            .sum();
+        assert!(
+            total_name_bytes <= MAX_HIVE_DECODED_VALUE_BYTES,
+            "decoded vk names exceeded hive budget: {total_name_bytes}"
+        );
     }
 }

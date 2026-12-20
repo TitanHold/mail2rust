@@ -116,8 +116,9 @@ impl MboxReader {
                     current_msg_bytes.clear();
                 }
             } else {
-                // mboxrd unescaping: if line starts with >From , remove one >
-                let slice = if line.starts_with(b">From ") || line.starts_with(b">>From ") {
+                // mboxrd unescaping: if line matches ^>+From , strip one leading '>'
+                let first_non_gt = line.iter().position(|&b| b != b'>').unwrap_or(line.len());
+                let slice = if first_non_gt > 0 && line[first_non_gt..].starts_with(b"From ") {
                     &line[1..]
                 } else {
                     &line[..]
