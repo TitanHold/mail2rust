@@ -7,7 +7,7 @@ Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a *
 
 - **Repository:** <https://github.com/TitanHold/mail2rust>
 - **Ecosystem Hub:** <https://guap.ca/mail2rust/> (part of the GUAP ecosystem)
-- **Current Version:** `3.5.0` (`Rust 2024 Edition`, requires Rust `1.89+`)
+- **Current Version:** `3.5.0` (`Rust 2024 Edition`, requires Rust `1.92+`)
 - **License:** Apache-2.0
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
@@ -18,7 +18,7 @@ Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a *
 
 ### Getting Started & Architecture
 * **[Workspace Architecture](Architecture)**: 13-crate dependency graph (`mail2rust-outlook` + `guap-kit`), streaming ingestion pipeline, `[MS-PST]` NDB/LTP engine, and dual-GUI structure.
-* **[Building, Testing & CI/CD](Building-Testing-and-CI-CD)**: Rust `1.89+` toolchain setup, platform dependencies, 13-crate workspace test suites, `cargo-deny`, CodeQL, and Policy G10 GitHub Actions CI/Release workflows.
+* **[Building, Testing & CI/CD](Building-Testing-and-CI-CD)**: Rust `1.92+` toolchain setup, platform dependencies, 13-crate workspace test suites, `cargo-deny`, CodeQL, and Policy G10 GitHub Actions CI/Release workflows.
 
 ### Desktop GUIs, Security & Reference
 * **[Dual-GUI Guide (Win32 & Iced)](Dual-GUI-Guide)**: Native Win32 (`mail2rust-win32` on `winsafe 0.0.29`) and cross-platform Iced (`mail2rust-iced` on `iced 0.14`) feature walkthrough.

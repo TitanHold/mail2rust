@@ -1,6 +1,6 @@
 # Workspace Architecture (`mail2rust`)
 
-`mail2rust` is structured as a modular **13-crate Cargo workspace** (`edition = "2024"`, MSRV `1.89`, resolver `2`), integrating shared `guap-kit` infrastructure (`guap-table`, `guap-export`, `guap-mcp`, `guap-gui-*`) while separating RFC/MAPI binary parsing and cryptographic forensics from the CLI, MCP server, and Dual-GUI surfaces.
+`mail2rust` is structured as a modular **13-crate Cargo workspace** (`edition = "2024"`, MSRV `1.92`, resolver `2`), integrating shared `guap-kit` infrastructure (`guap-table`, `guap-export`, `guap-mcp`, `guap-gui-*`) while separating RFC/MAPI binary parsing and cryptographic forensics from the CLI, MCP server, and Dual-GUI surfaces.
 
 ```mermaid
 flowchart LR

@@ -1,13 +1,13 @@
 # Building, Testing & CI/CD (`mail2rust`)
 
-`mail2rust` is a **13-crate Cargo workspace** targeting **Rust 2024 Edition** with a minimum supported Rust version (MSRV) of **1.89+**.
+`mail2rust` is a **13-crate Cargo workspace** targeting **Rust 2024 Edition** with a minimum supported Rust version (MSRV) of **1.92+**.
 
 ---
 
 ## 1. Local Toolchain & Platform Dependencies
 
 ### Windows (`x86_64-pc-windows-msvc`)
-- Rust `1.89+` (`rustup toolchain install stable`) with `rustfmt` and `clippy`.
+- Rust `1.92+` (`rustup toolchain install stable`) with `rustfmt` and `clippy`.
 - Builds all 4 binaries (`mail2rust`, `mail2rust-win32`, `mail2rust-iced`, `mail2rust-mcp`).
 
 ### Linux (`ubuntu-latest` / Debian-based)

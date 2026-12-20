@@ -19,7 +19,7 @@ resolver = "2"
 [workspace.package]
 version = "3.5.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.92"
 authors = ["Mail2Rust Contributors"]
 license = "Apache-2.0"
 repository = "https://github.com/TitanHold/mail2rust"
