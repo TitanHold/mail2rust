@@ -34,7 +34,7 @@ tools:
   - name: mail2rust_outlook_attach
     description: "List attachments in a PST, OST, MSG, MBOX, or EML source (read-only)."
   - name: mail2rust_outlook_attach_extract
-    description: "Bulk extract filtered attachments from PST/OST/MSG/MBOX/EML into a destination directory with SHA-256 custody manifest (read-only on source)."
+    description: "Bulk extract filtered attachments from PST/OST/MSG/MBOX/EML into a destination directory with SHA-256 custody manifest (writes files to disk; requires AllowMutating + confirm_destructive=true)."
   - name: mail2rust_outlook_attach_strip
     description: "Strip matching attachments from a PST/OST/MSG container (mutating; requires AllowMutating + confirm_destructive=true)."
   - name: mail2rust_outlook_stats

@@ -1706,3 +1706,88 @@ fn test_persistent_rollback_dir_cross_instance_auth_replay_tamper_and_dry_run() 
         assert!(target_file.is_file());
     }
 }
+
+#[test]
+fn test_convert_inline_backup_cap_matches_rollback_receipt_limit() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let rb_dir = temp_dir.path().join("rollback");
+    let sample_mbox = temp_dir.path().join("sample.mbox");
+    std::fs::write(
+        &sample_mbox,
+        b"From a@example.com Mon Nov 01 12:00:00 2026\nFrom: a@example.com\nSubject: Hi\n\nBody\n",
+    )
+    .unwrap();
+
+    // 1. Pre-existing 6 MiB file (> 4 MiB cap): must mark restorable=false cleanly instead of
+    // emitting a >10 MiB hex snapshot that silently fails rollback-dir persistence.
+    let big_dest = temp_dir.path().join("big_existing.mbox");
+    std::fs::write(&big_dest, vec![b'X'; 6 * 1024 * 1024]).unwrap();
+
+    let reg = Mutex::new(IssuedSnapshotRegistry::with_dir(&rb_dir).unwrap());
+    let big_resp = handle_jsonrpc_request_with_registry(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 920,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2rust_convert",
+                "arguments": {
+                    "source": sample_mbox.to_string_lossy(),
+                    "destination": big_dest.to_string_lossy(),
+                    "confirm_destructive": true
+                }
+            }
+        }),
+        PolicyMode::AllowMutating,
+        &reg,
+    )
+    .unwrap();
+    assert_eq!(big_resp["result"]["isError"], false);
+    let big_payload: Value = serde_json::from_str(big_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(big_payload["rollback_snapshot"]["restorable"], false);
+    assert!(big_payload["rollback_snapshot"]["before_state"]["previous_dest_hex"].is_null());
+
+    // 2. Pre-existing 4 MiB file (at cap): 8 MiB hex persists cleanly under 10 MiB receipt cap
+    // and restores byte-for-byte in a fresh cross-process registry.
+    let ok_bytes = vec![0x5Au8; 4 * 1024 * 1024];
+    let ok_dest = temp_dir.path().join("ok_existing.mbox");
+    std::fs::write(&ok_dest, &ok_bytes).unwrap();
+
+    let ok_resp = handle_jsonrpc_request_with_registry(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 921,
+            "method": "tools/call",
+            "params": {
+                "name": "mail2rust_convert",
+                "arguments": {
+                    "source": sample_mbox.to_string_lossy(),
+                    "destination": ok_dest.to_string_lossy(),
+                    "confirm_destructive": true
+                }
+            }
+        }),
+        PolicyMode::AllowMutating,
+        &reg,
+    )
+    .unwrap();
+    assert_eq!(ok_resp["result"]["isError"], false);
+    let ok_payload: Value = serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let snap = ok_payload["rollback_snapshot"].clone();
+    assert_eq!(snap["restorable"], true);
+
+    let reg_b = Mutex::new(IssuedSnapshotRegistry::with_dir(&rb_dir).unwrap());
+    let rb_resp = handle_jsonrpc_request_with_registry(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 922,
+            "method": "guap/rollback",
+            "params": { "snapshot": &snap, "confirm_destructive": true }
+        }),
+        PolicyMode::AllowMutating,
+        &reg_b,
+    )
+    .unwrap();
+    assert_eq!(rb_resp["result"]["structuredContent"]["status"], "rolled_back");
+    assert_eq!(std::fs::read(&ok_dest).unwrap(), ok_bytes);
+}

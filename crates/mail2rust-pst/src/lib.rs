@@ -457,4 +457,56 @@ mod tests {
         assert_eq!(out.bates_number, Some("B-0001".to_string()));
         assert!(out.legal_hold);
     }
+
+    #[test]
+    fn test_pst_large_folder_uses_xblock_for_7c_table_and_guards_u16_overflow() {
+        // 800 messages produce a 0x7C contents table > 8,192 bytes (0x32 + 800*12 + 14 = 9,664 bytes),
+        // which must be written via XBLOCK rather than an oversized single NDB block.
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = PstWriter::new(&mut buffer, true).unwrap();
+            let inbox = writer.add_folder("Inbox", None).unwrap();
+            for i in 0..800u32 {
+                let msg = EmailMessage {
+                    id: format!("m_{i}"),
+                    message_id: format!("<m_{i}@example.com>"),
+                    conversation_id: format!("c_{i}"),
+                    folder_path: vec!["Inbox".to_string()],
+                    subject: format!("Msg {i}"),
+                    from: EmailAddress::new("Alice", "alice@example.com"),
+                    to: Vec::new(),
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    date: Utc::now(),
+                    size_bytes: 16,
+                    body_text: "ok".to_string(),
+                    body_html: None,
+                    raw_mime: Vec::new(),
+                    attachments: Vec::new(),
+                    mapi_properties: Vec::new(),
+                    flags: MessageFlags::default(),
+                    importance: Importance::Normal,
+                    sha256: String::new(),
+                    md5: String::new(),
+                    bates_number: None,
+                    legal_hold: false,
+                    source_format: "EML".to_string(),
+                };
+                writer.add_message(&msg, inbox).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        let report = PstValidator::validate(&mut buffer).expect("validate large-folder PST");
+        assert!(report.is_valid, "validation errors: {:?}", report.errors);
+
+        let mut reader = PstReader::open(&mut buffer).expect("open large-folder PST");
+        let messages = reader.read_all_messages().expect("read 800 messages");
+        assert_eq!(messages.len(), 800);
+
+        // Exceeding 16-bit offset limit must return InvalidData instead of silently truncating.
+        let too_many: Vec<u32> = (0..(ltp::MAX_SUBITEM_TABLE_7C_ENTRIES as u32 + 10)).collect();
+        let err = ltp::try_build_subitem_table_7c(&too_many).expect_err("must reject >65535B 0x7C table");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
 }

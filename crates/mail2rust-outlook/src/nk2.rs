@@ -868,7 +868,8 @@ impl ActionCommand for Nk2EditCommand {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
-        const MAX_INLINE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+        // 4 MiB raw -> 8 MiB hex, staying under the 10 MiB rollback receipt cap & 16 MiB stdio line cap.
+        const MAX_INLINE_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
 
         let path_str = args
             .get("path")
