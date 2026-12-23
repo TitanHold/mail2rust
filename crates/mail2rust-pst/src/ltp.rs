@@ -89,11 +89,13 @@ pub fn mail2rust_chunk_tag(index: u32) -> u32 {
     (0x8542u32.wrapping_add(index) << 16) | 0x0102
 }
 
+/// Maximum number of subitem IDs that fit in a single 16-bit indexed `0x7C` table block.
+pub const MAX_SUBITEM_TABLE_7C_ENTRIES: usize = (u16::MAX as usize - (12 + 8 + 22 + 8 + 14)) / 12;
+
 /// Builds a minimal conformant `0x7C` table whose only column is
-/// `PR_SUBITEM_IDENTIFIER` (`0x67F2`, PT_LONG). libpff uses this value to map a
-/// hierarchy/contents row to an NBT descriptor, so this is sufficient for
-/// folder and message enumeration.
-pub fn build_subitem_table_7c(ids: &[u32]) -> Vec<u8> {
+/// `PR_SUBITEM_IDENTIFIER` (`0x67F2`, PT_LONG), failing cleanly if `ids.len()`
+/// would overflow the 16-bit BTH offset table.
+pub fn try_build_subitem_table_7c(ids: &[u32]) -> io::Result<Vec<u8>> {
     const HEADER: usize = 12;
     const B5: usize = 8;
     const SEVEN_C: usize = 22;
@@ -101,10 +103,32 @@ pub fn build_subitem_table_7c(ids: &[u32]) -> Vec<u8> {
 
     let header_end = HEADER + B5; // 0x14
     let records_end = header_end + SEVEN_C + COLUMN; // 0x32
-    let values_end = records_end + ids.len() * 8;
-    let index_offset = values_end + ids.len() * 4;
+    let records_bytes = ids
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "0x7C table record size overflow"))?;
+    let values_bytes = ids
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "0x7C table value size overflow"))?;
+    let values_end = records_end
+        .checked_add(records_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "0x7C table offset overflow"))?;
+    let index_offset = values_end
+        .checked_add(values_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "0x7C table index offset overflow"))?;
+    if index_offset > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "0x7C subitem table with {} entries exceeds single-block 16-bit offset limit ({} bytes > 65535)",
+                ids.len(),
+                index_offset
+            ),
+        ));
+    }
 
-    let mut buf = Vec::with_capacity(index_offset + 12);
+    let mut buf = Vec::with_capacity(index_offset + 14);
 
     // BTH header
     buf.write_u16::<LittleEndian>(index_offset as u16).unwrap();
@@ -162,7 +186,15 @@ pub fn build_subitem_table_7c(ids: &[u32]) -> Vec<u8> {
     for offset in offsets {
         buf.write_u16::<LittleEndian>(offset).unwrap();
     }
-    buf
+    Ok(buf)
+}
+
+/// Builds a minimal conformant `0x7C` table whose only column is
+/// `PR_SUBITEM_IDENTIFIER` (`0x67F2`, PT_LONG). libpff uses this value to map a
+/// hierarchy/contents row to an NBT descriptor, so this is sufficient for
+/// folder and message enumeration.
+pub fn build_subitem_table_7c(ids: &[u32]) -> Vec<u8> {
+    try_build_subitem_table_7c(ids).expect("0x7C subitem table exceeds 16-bit offset limit")
 }
 
 const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;

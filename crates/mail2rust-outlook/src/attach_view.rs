@@ -490,12 +490,16 @@ impl ActionCommand for OutlookAttachExtractCommand {
         let recs = collect_attachments(Path::new(src), &att_filter)
             .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
 
+        const MAX_INLINE_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
         let dest_path = Path::new(dest);
         let dir_existed = dest_path.exists();
         let manifest_path = dest_path.join("custody_manifest.json");
         let manifest_existed = manifest_path.exists();
         let previous_manifest = if !dry_run && manifest_existed {
-            fs::read_to_string(&manifest_path).ok()
+            fs::metadata(&manifest_path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= MAX_INLINE_MANIFEST_BYTES)
+                .and_then(|_| fs::read_to_string(&manifest_path).ok())
         } else {
             None
         };
@@ -677,7 +681,8 @@ impl ActionCommand for OutlookAttachStripCommand {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
-        const MAX_INLINE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+        // 4 MiB raw -> 8 MiB hex, staying under the 10 MiB rollback receipt cap & 16 MiB stdio line cap.
+        const MAX_INLINE_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
 
         let src = args
             .get("source")

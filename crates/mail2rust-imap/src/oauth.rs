@@ -1,8 +1,7 @@
 use native_tls::TlsConnector;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::Write;
 use std::path::Path;
 
 /// Supported authentication mechanisms for IMAP connections.
@@ -444,7 +443,7 @@ fn https_post_form(url_str: &str, params: &[(&str, &str)]) -> Result<String, Box
         format!("{}:443", host)
     };
     let sni_host = crate::strip_ipv6_brackets(host);
-    let tcp_stream = TcpStream::connect(&addr)?;
+    let tcp_stream = crate::jmap::connect_tcp_with_timeout(&addr, std::time::Duration::from_secs(15))?;
     tcp_stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
     tcp_stream.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
 
@@ -470,35 +469,30 @@ fn https_post_form(url_str: &str, params: &[(&str, &str)]) -> Result<String, Box
     tls_stream.flush()?;
 
     const MAX_OAUTH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-    let mut response_bytes = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match tls_stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if response_bytes.len().saturating_add(n) > MAX_OAUTH_RESPONSE_BYTES {
-                    return Err(format!(
-                        "OAuth HTTP response exceeded maximum allowed size of {} bytes",
-                        MAX_OAUTH_RESPONSE_BYTES
-                    )
-                    .into());
-                }
-                response_bytes.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
-            Err(e) => return Err(Box::new(e)),
-        }
-    }
+    let raw_response = crate::jmap::read_http_response(&mut tls_stream, MAX_OAUTH_RESPONSE_BYTES)?;
+    parse_oauth_http_response(&raw_response)
+}
 
-    let response_str = String::from_utf8_lossy(&response_bytes).to_string();
+/// Extracts and decodes the HTTP/1.1 response body (including `Transfer-Encoding: chunked`).
+fn parse_oauth_http_response(raw_response: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
+    let (header_end, sep_len) = crate::jmap::find_subsequence(raw_response, b"\r\n\r\n")
+        .map(|idx| (idx, 4usize))
+        .or_else(|| crate::jmap::find_subsequence(raw_response, b"\n\n").map(|idx| (idx, 2usize)))
+        .ok_or_else(|| "Malformed OAuth HTTP response: missing header terminator".to_string())?;
 
-    // Split headers from body
-    if let Some(pos) = response_str.find("\r\n\r\n") {
-        Ok(response_str[pos + 4..].to_string())
-    } else if let Some(pos) = response_str.find("\n\n") {
-        Ok(response_str[pos + 2..].to_string())
+    let header_part = String::from_utf8_lossy(&raw_response[..header_end]);
+    let _status_code = crate::jmap::parse_http_status_line(&header_part)?;
+    let body_bytes = &raw_response[header_end + sep_len..];
+
+    let is_chunked = header_part.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+
+    if is_chunked {
+        Ok(crate::jmap::decode_chunked_body(body_bytes)?)
     } else {
-        Ok(response_str)
+        Ok(String::from_utf8_lossy(body_bytes).into_owned())
     }
 }
 
@@ -700,5 +694,32 @@ mod tests {
         assert_eq!(mode, 0o600, "token file must have 0600 permissions, got {:o}", mode);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_oauth_http_response_decodes_chunked_transfer_encoding() {
+        let part1 = r#"{"access_token":"tok_chunked_123","#;
+        let part2 = r#""token_type":"Bearer","expires_in":3600}"#;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            part1,
+            part2.len(),
+            part2
+        );
+        let body = parse_oauth_http_response(raw.as_bytes()).expect("chunked OAuth HTTP response");
+        let parsed = parse_oauth_token_response(&body, "test").expect("parse chunked token JSON");
+        assert_eq!(parsed.access_token, "tok_chunked_123");
+        assert_eq!(parsed.token_type, "Bearer");
+        assert_eq!(parsed.expires_in, Some(3600));
+    }
+
+    #[test]
+    fn test_oauth_http_response_rejects_malformed_headers() {
+        let err = parse_oauth_http_response(b"NOT_AN_HTTP_RESPONSE").expect_err("missing headers");
+        assert!(err.to_string().contains("missing header terminator"));
+
+        let err2 = parse_oauth_http_response(b"GARBAGE_STATUS\r\n\r\n{}").expect_err("bad status line");
+        assert!(err2.to_string().contains("Malformed HTTP"));
     }
 }

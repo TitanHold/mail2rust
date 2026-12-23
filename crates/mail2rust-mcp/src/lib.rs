@@ -796,34 +796,49 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 return Err(format!("Source path does not exist: {}", src_str));
             }
 
-            const MAX_INLINE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+            // Cap combined raw inline backup at 4 MiB (<= 8 MiB hex) so persisted receipts always
+            // stay under MAX_ROLLBACK_RECEIPT_BYTES (10 MiB) and MAX_RPC_LINE_BYTES (16 MiB).
+            const MAX_INLINE_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
             let dest_existed = dest_path.exists();
             let dest_parent_existed = dest_path
                 .parent()
                 .is_none_or(|p| p.as_os_str().is_empty() || p.exists());
-            let previous_dest_hex = if dest_existed {
-                std::fs::metadata(dest_path)
-                    .ok()
-                    .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
-                    .and_then(|_| std::fs::read(dest_path).ok())
-                    .map(|bytes| encode_hex(&bytes))
-            } else {
-                None
-            };
             let checkpoint_existed = checkpoint_file.map(|p| Path::new(p).exists()).unwrap_or(false);
             let checkpoint_parent_existed = checkpoint_file.map(|p| {
                 Path::new(p)
                     .parent()
                     .is_none_or(|par| par.as_os_str().is_empty() || par.exists())
             });
-            let previous_checkpoint_hex = checkpoint_file.and_then(|chk| {
-                let p = Path::new(chk);
-                std::fs::metadata(p)
+            let dest_file_len = if dest_existed {
+                std::fs::metadata(dest_path)
                     .ok()
-                    .filter(|m| m.is_file() && m.len() <= MAX_INLINE_BACKUP_BYTES)
-                    .and_then(|_| std::fs::read(p).ok())
-                    .map(|bytes| encode_hex(&bytes))
-            });
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+            } else {
+                None
+            };
+            let chk_file_len = if checkpoint_existed {
+                checkpoint_file.and_then(|chk| {
+                    std::fs::metadata(Path::new(chk))
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                })
+            } else {
+                None
+            };
+            let combined_inline_ok =
+                dest_file_len.unwrap_or(0).saturating_add(chk_file_len.unwrap_or(0)) <= MAX_INLINE_BACKUP_BYTES;
+            let previous_dest_hex = if dest_existed && combined_inline_ok && dest_file_len.is_some() {
+                std::fs::read(dest_path).ok().map(|bytes| encode_hex(&bytes))
+            } else {
+                None
+            };
+            let previous_checkpoint_hex = if checkpoint_existed && combined_inline_ok && chk_file_len.is_some() {
+                checkpoint_file.and_then(|chk| std::fs::read(Path::new(chk)).ok().map(|bytes| encode_hex(&bytes)))
+            } else {
+                None
+            };
 
             let start_time = std::time::Instant::now();
             let mut messages = read_mailbox_messages(src_path).map_err(|e| format!("Ingestion failed: {}", e))?;
@@ -1197,7 +1212,9 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 dry_run: false,
             };
 
-            const MAX_INLINE_BACKUP_BYTES: u64 = 8 * 1024 * 1024;
+            // Cap raw inline backup at 4 MiB (<= 8 MiB hex) so persisted receipts stay under
+            // MAX_ROLLBACK_RECEIPT_BYTES (10 MiB) and MAX_RPC_LINE_BYTES (16 MiB).
+            const MAX_INLINE_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
             let dest_path = Path::new(dest_str);
             let dest_existed = dest_path.exists();
             let parent_existed = dest_path

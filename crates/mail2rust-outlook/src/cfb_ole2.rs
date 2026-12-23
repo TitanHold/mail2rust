@@ -292,17 +292,34 @@ impl CfbContainer {
         }
         let dir_start = alloc_regular_chain(&dir_bytes, &mut regular_sectors, &mut fat);
 
-        // Compute FAT sector count iteratively (128 FAT entries per 512B sector)
+        // Compute FAT and DIFAT sector counts iteratively
+        // (128 FAT entries per 512B FAT sector; 109 FAT IDs in header + 127 FAT IDs per DIFAT sector).
+        const HEADER_DIFAT_SLOTS: usize = 109;
+        const DIFAT_SLOTS_PER_SECTOR: usize = 127;
+        let data_sects = regular_sectors.len();
         let mut num_fat_sects = 1usize;
+        let mut num_difat_sects = 0usize;
         loop {
-            let total_sects = regular_sectors.len() + num_fat_sects;
-            let needed = total_sects.div_ceil(128).max(1);
-            if needed == num_fat_sects {
+            let needed_difat = num_fat_sects
+                .saturating_sub(HEADER_DIFAT_SLOTS)
+                .div_ceil(DIFAT_SLOTS_PER_SECTOR);
+            let total_sects = data_sects + num_fat_sects + needed_difat;
+            let needed_fat = total_sects.div_ceil(128).max(1);
+            if needed_fat == num_fat_sects && needed_difat == num_difat_sects {
                 break;
             }
-            num_fat_sects = needed;
+            num_fat_sects = needed_fat;
+            num_difat_sects = needed_difat;
         }
-        // Append FAT sectors themselves marked as FATSECT
+
+        // Allocate DIFAT sectors (marked DIFSECT) and FAT sectors (marked FATSECT)
+        let mut difat_sect_ids = Vec::with_capacity(num_difat_sects);
+        for _ in 0..num_difat_sects {
+            let sid = regular_sectors.len() as u32;
+            difat_sect_ids.push(sid);
+            fat.push(DIFSECT);
+            regular_sectors.push(vec![0u8; 512]);
+        }
         let mut fat_sect_ids = Vec::with_capacity(num_fat_sects);
         for _ in 0..num_fat_sects {
             let sid = regular_sectors.len() as u32;
@@ -321,6 +338,17 @@ impl CfbContainer {
             }
             regular_sectors[sect_id as usize] = sec;
         }
+        for (d, &sect_id) in difat_sect_ids.iter().enumerate() {
+            let mut sec = vec![0u8; 512];
+            let base = HEADER_DIFAT_SLOTS + d * DIFAT_SLOTS_PER_SECTOR;
+            for j in 0..DIFAT_SLOTS_PER_SECTOR {
+                let val = fat_sect_ids.get(base + j).copied().unwrap_or(FREESECT);
+                sec[j * 4..j * 4 + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            let next_difat = difat_sect_ids.get(d + 1).copied().unwrap_or(ENDOFCHAIN);
+            sec[DIFAT_SLOTS_PER_SECTOR * 4..512].copy_from_slice(&next_difat.to_le_bytes());
+            regular_sectors[sect_id as usize] = sec;
+        }
 
         // Build 512-byte Header
         let mut out = vec![0u8; 512 + regular_sectors.len() * 512];
@@ -335,9 +363,10 @@ impl CfbContainer {
         out[0x38..0x3C].copy_from_slice(&4096u32.to_le_bytes());
         out[0x3C..0x40].copy_from_slice(&minifat_start.to_le_bytes());
         out[0x40..0x44].copy_from_slice(&minifat_sects.to_le_bytes());
-        out[0x44..0x48].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
-        out[0x48..0x4C].copy_from_slice(&0u32.to_le_bytes());
-        for i in 0..109 {
+        let first_difat = difat_sect_ids.first().copied().unwrap_or(ENDOFCHAIN);
+        out[0x44..0x48].copy_from_slice(&first_difat.to_le_bytes());
+        out[0x48..0x4C].copy_from_slice(&(num_difat_sects as u32).to_le_bytes());
+        for i in 0..HEADER_DIFAT_SLOTS {
             let val = fat_sect_ids.get(i).copied().unwrap_or(FREESECT);
             out[0x4C + i * 4..0x50 + i * 4].copy_from_slice(&val.to_le_bytes());
         }
@@ -1154,5 +1183,78 @@ mod tests {
             matches!(err, OutlookError::CorruptStructure(ref msg) if msg.contains("budget")),
             "expected cumulative decoded budget rejection, got {err:?}"
         );
+    }
+
+    #[test]
+    fn cfb_serialize_emits_difat_sectors_for_containers_over_7_mib() {
+        // An 8 MiB attachment needs > 16,384 sectors (> 128 FAT sectors > 109 header DIFAT slots),
+        // requiring extended DIFAT sectors so neither directory nor payload is truncated.
+        let large_payload: Vec<u8> = (0usize..(8 * 1024 * 1024))
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8)
+            .collect();
+        let msg = EmailMessage {
+            id: "difat_1".to_string(),
+            message_id: "<difat@example.com>".to_string(),
+            conversation_id: "conv_difat".to_string(),
+            folder_path: vec!["Inbox".to_string()],
+            subject: "Large DIFAT MSG".to_string(),
+            from: EmailAddress::new("Alice", "alice@example.com"),
+            to: vec![EmailAddress::new("Bob", "bob@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            date: Utc::now(),
+            size_bytes: large_payload.len(),
+            body_text: "Body with 8 MiB attachment".to_string(),
+            body_html: None,
+            raw_mime: Vec::new(),
+            attachments: vec![
+                Attachment::new(
+                    "keep_8mb.bin".to_string(),
+                    "application/octet-stream".to_string(),
+                    large_payload.clone(),
+                    None,
+                ),
+                Attachment::new(
+                    "drop_me.txt".to_string(),
+                    "text/plain".to_string(),
+                    b"strip this attachment".to_vec(),
+                    None,
+                ),
+            ],
+            mapi_properties: Vec::new(),
+            flags: MessageFlags::default(),
+            importance: Importance::Normal,
+            sha256: String::new(),
+            md5: String::new(),
+            bates_number: None,
+            legal_hold: false,
+            source_format: "MSG".to_string(),
+        };
+
+        let raw_msg = build_msg_cfb_bytes(&msg);
+        let num_fat_sects = u32::from_le_bytes(raw_msg[0x2C..0x30].try_into().unwrap());
+        let first_difat = u32::from_le_bytes(raw_msg[0x44..0x48].try_into().unwrap());
+        let num_difat_sects = u32::from_le_bytes(raw_msg[0x48..0x4C].try_into().unwrap());
+        assert!(num_fat_sects > 109, "expected >109 FAT sectors, got {num_fat_sects}");
+        assert_ne!(first_difat, ENDOFCHAIN, "expected valid first DIFAT sector");
+        assert!(num_difat_sects >= 1, "expected >=1 DIFAT sector, got {num_difat_sects}");
+
+        // Strip drop_me.txt and verify the rewritten >7 MiB .msg round-trips cleanly via both parsers.
+        let mut to_strip = HashSet::new();
+        to_strip.insert("drop_me.txt".to_string());
+        let (stripped, removed) = strip_msg_cfb_bytes(&raw_msg, &to_strip).expect("strip large msg");
+        assert_eq!(removed, 1);
+
+        let reparsed_doc = MsgDocument::parse_bytes(&stripped).expect("MsgDocument::parse_bytes");
+        assert_eq!(reparsed_doc.subject, "Large DIFAT MSG");
+        assert_eq!(reparsed_doc.attachments.len(), 1);
+        assert_eq!(reparsed_doc.attachments[0].filename, "keep_8mb.bin");
+        assert_eq!(reparsed_doc.attachments[0].data.len(), large_payload.len());
+        assert_eq!(reparsed_doc.attachments[0].data, large_payload);
+
+        let core_msg = mail2rust_core::MsgReader::parse(&stripped, vec!["Inbox".to_string()]).expect("MsgReader");
+        assert_eq!(core_msg.attachments.len(), 1);
+        assert_eq!(core_msg.attachments[0].data.len(), large_payload.len());
+        assert_eq!(core_msg.attachments[0].data, large_payload);
     }
 }

@@ -771,7 +771,7 @@ fn validate_session_api_target(session: &ValidatedHttpTarget<'_>, api: &Validate
     Ok(())
 }
 
-fn connect_tcp_with_timeout(
+pub(crate) fn connect_tcp_with_timeout(
     connect_addr: &str,
     total_timeout: std::time::Duration,
 ) -> Result<TcpStream, Box<dyn std::error::Error>> {
@@ -809,7 +809,7 @@ fn connect_tcp_with_timeout(
     })
 }
 
-fn parse_http_status_line(header_part: &str) -> Result<u16, String> {
+pub(crate) fn parse_http_status_line(header_part: &str) -> Result<u16, String> {
     let status_line = header_part
         .lines()
         .next()
@@ -869,7 +869,10 @@ fn is_chunked_body_complete(body: &[u8]) -> bool {
     false
 }
 
-fn read_http_response<R: Read>(stream: &mut R, max_bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+pub(crate) fn read_http_response<R: Read>(
+    stream: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut raw_response = Vec::new();
     let mut buf = [0u8; 4096];
     let mut header_info: Option<(usize, usize)> = None;
@@ -1015,11 +1018,11 @@ fn http_request(
     Ok((status_code, final_body))
 }
 
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-fn decode_chunked_body(body: &[u8]) -> Result<String, String> {
+pub(crate) fn decode_chunked_body(body: &[u8]) -> Result<String, String> {
     let mut out = Vec::new();
     let mut rest = body;
     let mut saw_terminator = false;

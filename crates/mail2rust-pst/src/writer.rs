@@ -5,7 +5,7 @@ use crate::ltp::{
     PR_DISPLAY_NAME_W, PR_DISPLAY_TO_W, PR_EMAIL_ADDRESS_W, PR_HASATTACH, PR_IMPORTANCE, PR_INTERNET_MESSAGE_ID_W,
     PR_MAIL2RUST_PRESERVED_COUNT, PR_MESSAGE_CLASS_W, PR_MESSAGE_DELIVERY_TIME, PR_MESSAGE_FLAGS, PR_PST_PASSWORD,
     PR_RECIPIENT_TYPE, PR_SENDER_EMAIL_ADDRESS_W, PR_SENDER_NAME_W, PR_SMTP_ADDRESS_W, PR_SUBFOLDERS, PR_SUBJECT_W,
-    PropertyContext, TableContext, TableContextRow, build_subitem_table_7c, mail2rust_chunk_tag,
+    PropertyContext, TableContext, TableContextRow, mail2rust_chunk_tag, try_build_subitem_table_7c,
 };
 use crate::ndb::{
     AMAP_START_OFFSET, DATA_START_OFFSET, NID_ATTACHMENT_TABLE, NID_MESSAGE_STORE, NID_RECIPIENT_TABLE,
@@ -88,8 +88,17 @@ impl<W: Write + Seek> PstWriter<W> {
     }
 
     fn write_padded_ndb_block(&mut self, bid: u64, payload: &[u8]) -> io::Result<u64> {
+        let len_u16 = u16::try_from(payload.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "NDB block payload ({} bytes) exceeds 16-bit block length field",
+                    payload.len()
+                ),
+            )
+        })?;
         let offset = self.current_offset;
-        let len = payload.len() as u32;
+        let len = u32::from(len_u16);
 
         // A Unicode NDB block is padded to a 64-byte boundary and carries a
         // 16-byte footer (data size u16, sig u16, checksum u32, back pointer u64)
@@ -102,7 +111,7 @@ impl<W: Write + Seek> PstWriter<W> {
         let mut block = vec![0u8; block_size];
         block[..len as usize].copy_from_slice(payload);
         let footer = block_size - FOOTER_SIZE;
-        block[footer..footer + 2].copy_from_slice(&(len as u16).to_le_bytes());
+        block[footer..footer + 2].copy_from_slice(&len_u16.to_le_bytes());
 
         self.writer.seek(SeekFrom::Start(offset))?;
         self.writer.write_all(&block)?;
@@ -474,13 +483,13 @@ impl<W: Write + Seek> PstWriter<W> {
         let children = self.folder_children.clone();
         let messages = self.folder_messages.clone();
         for (folder_nid, child_ids) in children {
-            let data = build_subitem_table_7c(&child_ids);
-            let bid = self.write_block(data)?;
+            let data = try_build_subitem_table_7c(&child_ids)?;
+            let bid = self.write_stream_or_block(data)?;
             self.nbt_entries.push((folder_nid + 11, bid, 0, folder_nid));
         }
         for (folder_nid, msg_ids) in messages {
-            let data = build_subitem_table_7c(&msg_ids);
-            let bid = self.write_block(data)?;
+            let data = try_build_subitem_table_7c(&msg_ids)?;
+            let bid = self.write_stream_or_block(data)?;
             self.nbt_entries.push((folder_nid + 12, bid, 0, folder_nid));
         }
 
