@@ -1137,42 +1137,108 @@ fn export_messages_to_target(
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed creating output directory: {e}"))?;
     }
 
     match format {
         ExportFormat::Pst => {
-            let file = File::create(dest).map_err(|e| format!("Failed creating PST file: {e}"))?;
-            let mut writer =
-                PstWriter::with_encryption(file, encryption, password).map_err(|e| format!("PST init failed: {e}"))?;
+            if let Ok(meta) = std::fs::symlink_metadata(dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!("Refusing to overwrite symlink '{}'", dest.display()));
+            }
+            let parent = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let fname = dest.file_name().and_then(|s| s.to_str()).unwrap_or("export.pst");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_path = parent.join(format!(".{fname}.{}.{nanos}.tmp", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts
+                .open(&tmp_path)
+                .map_err(|e| format!("Failed creating temporary PST file: {e}"))?;
+            let mut writer = match PstWriter::with_encryption(file, encryption, password) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("PST init failed: {e}"));
+                }
+            };
             let root_name = if pst_root.trim().is_empty() {
                 "Imported (Mail2Rust)"
             } else {
                 pst_root.trim()
             };
-            let root_nid = writer.add_folder(root_name, None).unwrap_or(0x8000);
+            let root_nid = match writer.add_folder(root_name, None) {
+                Ok(nid) => nid,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("Failed creating root PST folder '{root_name}': {e}"));
+                }
+            };
 
+            let mut exported_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut folder_warnings = 0usize;
+            let mut first_error: Option<String> = None;
             for msg in messages {
-                let target_nid = writer
-                    .ensure_folder_path(&msg.folder_path, Some(root_name))
-                    .unwrap_or(root_nid);
-                let _ = writer.add_message(msg, target_nid);
+                let target_nid = match writer.ensure_folder_path(&msg.folder_path, Some(root_name)) {
+                    Ok(nid) => nid,
+                    Err(e) => {
+                        folder_warnings += 1;
+                        if first_error.is_none() {
+                            first_error = Some(format!("folder path error: {e}"));
+                        }
+                        root_nid
+                    }
+                };
+                match writer.add_message(msg, target_nid) {
+                    Ok(_) => exported_count += 1,
+                    Err(e) => {
+                        failed_count += 1;
+                        if first_error.is_none() {
+                            first_error = Some(e.to_string());
+                        }
+                    }
+                }
             }
 
-            writer.finalize().map_err(|e| format!("PST finalize failed: {e}"))?;
-            if let Ok(vfile) = File::open(dest)
-                && let Ok(report) = PstValidator::validate(vfile)
-            {
-                return Ok(format!(
-                    "Success: Exported {} message(s) to valid [MS-PST] container '{}' (CRC-32: 0x{:08X}).",
-                    messages.len(),
+            if let Err(e) = writer.finalize() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("PST finalize failed: {e}"));
+            }
+            if let Ok(sync_f) = std::fs::OpenOptions::new().write(true).open(&tmp_path) {
+                let _ = sync_f.sync_all();
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, dest) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Failed committing PST file '{}': {e}", dest.display()));
+            }
+            let crc_note = File::open(dest)
+                .ok()
+                .and_then(|vfile| PstValidator::validate(vfile).ok())
+                .map(|r| format!(" (CRC-32: 0x{:08X})", r.calculated_crc))
+                .unwrap_or_default();
+            if failed_count > 0 || folder_warnings > 0 {
+                return Err(format!(
+                    "Partial PST export to '{}'{crc_note}: exported {exported_count}/{} message(s), {failed_count} failed, {folder_warnings} folder fallback(s). First error: {}",
                     dest.display(),
-                    report.calculated_crc
+                    messages.len(),
+                    first_error.unwrap_or_else(|| "unknown error".to_string())
                 ));
             }
             Ok(format!(
-                "Success: Exported {} message(s) to PST '{}'.",
-                messages.len(),
+                "Success: Exported {exported_count} message(s) to valid [MS-PST] container '{}'{crc_note}.",
                 dest.display()
             ))
         }

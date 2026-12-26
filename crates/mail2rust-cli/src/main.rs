@@ -1150,32 +1150,75 @@ fn write_single_pst(
     pst_root: Option<&str>,
     flatten: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
+    if let Ok(meta) = std::fs::symlink_metadata(destination)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("Refusing to overwrite symlink '{}'", destination.display()).into());
     }
-    let file = File::create(destination)?;
-    let mut writer = PstWriter::with_encryption(file, encryption, password.map(|s| s.to_string()))?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let fname = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive.pst");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{fname}.{}.{nanos}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp_path)?;
+        let mut writer = PstWriter::with_encryption(file, encryption, password.map(|s| s.to_string()))?;
 
-    let root_nid = match pst_root {
-        Some(root_name) if !root_name.trim().is_empty() => writer.add_folder(root_name.trim(), None)?,
-        _ => writer.add_folder("Inbox", None)?,
-    };
-
-    let parent_folder_name = match pst_root {
-        Some(root_name) if !root_name.trim().is_empty() => Some(root_name.trim()),
-        _ => None,
-    };
-
-    for m in messages {
-        let fnid = if flatten {
-            root_nid
-        } else {
-            writer.ensure_folder_path(&m.folder_path, parent_folder_name)?
+        let root_nid = match pst_root {
+            Some(root_name) if !root_name.trim().is_empty() => writer.add_folder(root_name.trim(), None)?,
+            _ => writer.add_folder("Inbox", None)?,
         };
-        writer.add_message(m, fnid)?;
-    }
 
-    writer.finalize()?;
+        let parent_folder_name = match pst_root {
+            Some(root_name) if !root_name.trim().is_empty() => Some(root_name.trim()),
+            _ => None,
+        };
+
+        for m in messages {
+            let fnid = if flatten {
+                root_nid
+            } else {
+                writer.ensure_folder_path(&m.folder_path, parent_folder_name)?
+            };
+            writer.add_message(m, fnid)?;
+        }
+
+        writer.finalize()?;
+        if let Ok(sync_f) = std::fs::OpenOptions::new().write(true).open(&tmp_path) {
+            sync_f.sync_all()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(destination)
+        && meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Refusing to overwrite symlink '{}'", destination.display()).into());
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, destination) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     info!(dest = ?destination, count = messages.len(), "PST generated successfully");
     Ok(())
 }

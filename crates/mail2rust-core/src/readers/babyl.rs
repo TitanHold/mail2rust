@@ -12,8 +12,16 @@ impl BabylReader {
         mut reader: R,
         folder_path: Vec<String>,
     ) -> Result<Vec<EmailMessage>, Box<dyn std::error::Error>> {
+        const MAX_BABYL_BYTES: u64 = 128 * 1024 * 1024;
         let mut text = String::new();
-        reader.read_to_string(&mut text)?;
+        reader.by_ref().take(MAX_BABYL_BYTES + 1).read_to_string(&mut text)?;
+        if (text.len() as u64) > MAX_BABYL_BYTES {
+            return Err(format!(
+                "Babyl input exceeds maximum in-memory parse limit ({} MiB)",
+                MAX_BABYL_BYTES / (1024 * 1024)
+            )
+            .into());
+        }
 
         let mut messages = Vec::new();
         let parts: Vec<&str> = text.split("\u{1f}").collect(); // Split by 0x1F unit separator

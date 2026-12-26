@@ -103,10 +103,14 @@ pub fn parse_oab_bytes(raw: &[u8]) -> OutlookResult<Vec<OabEntry>> {
 
     for rec_idx in 0..total_recs {
         let Some(rec_hdr_end) = cur.checked_add(4) else {
-            break;
+            return Err(OutlookError::CorruptStructure(format!(
+                "Truncated OAB record header #{rec_idx}"
+            )));
         };
         if rec_hdr_end > raw.len() {
-            break;
+            return Err(OutlookError::CorruptStructure(format!(
+                "Truncated OAB record header #{rec_idx}"
+            )));
         }
         let rec_size = u32::from_le_bytes(raw[cur..rec_hdr_end].try_into().unwrap()) as usize;
         cur = rec_hdr_end;
@@ -319,5 +323,19 @@ mod tests {
         varint_buf.extend_from_slice(&rec_body);
         let parsed = parse_oab_bytes(&varint_buf).expect("huge binary varint must not overflow");
         assert!(parsed.is_empty());
+
+        // 3. Truncated record header before ulTotRecs must return CorruptStructure, never Ok(partial)
+        let mut trunc_hdr = Vec::new();
+        trunc_hdr.extend_from_slice(&OAB_UNCOMPRESSED_V4_MAGIC.to_le_bytes());
+        trunc_hdr.extend_from_slice(&1u32.to_le_bytes()); // ulSerial
+        trunc_hdr.extend_from_slice(&2u32.to_le_bytes()); // ulTotRecs = 2
+        trunc_hdr.extend_from_slice(&1u32.to_le_bytes()); // 1 prop
+        trunc_hdr.extend_from_slice(&PR_DISPLAY_NAME_W.to_le_bytes());
+        trunc_hdr.extend_from_slice(&0u32.to_le_bytes());
+        let err = parse_oab_bytes(&trunc_hdr).unwrap_err();
+        assert!(
+            matches!(err, OutlookError::CorruptStructure(ref m) if m.contains("record header")),
+            "expected truncated header error, got: {err:?}"
+        );
     }
 }

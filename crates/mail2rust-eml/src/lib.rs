@@ -127,20 +127,56 @@ impl EmlExporter {
 
         let mut final_path = target_dir.join(&base_name);
         let mut counter = 1;
-
-        while self.seen_paths.contains(&final_path) || final_path.exists() {
-            let stem = Path::new(&base_name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("email");
-            let new_name = format!("{} ({}).eml", stem, counter);
-            final_path = target_dir.join(new_name);
-            counter += 1;
-        }
+        let mut file = loop {
+            if self.seen_paths.contains(&final_path) {
+                let stem = Path::new(&base_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("email");
+                final_path = target_dir.join(format!("{} ({}).eml", stem, counter));
+                counter += 1;
+                continue;
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    any(target_arch = "aarch64", target_arch = "arm")
+                ))]
+                opts.custom_flags(0x8000);
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    not(any(target_arch = "aarch64", target_arch = "arm"))
+                ))]
+                opts.custom_flags(0x20000);
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly"
+                ))]
+                opts.custom_flags(0x0100);
+            }
+            match opts.open(&final_path) {
+                Ok(f) => break f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && counter <= 100_000 => {
+                    let stem = Path::new(&base_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("email");
+                    final_path = target_dir.join(format!("{} ({}).eml", stem, counter));
+                    counter += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
 
         self.seen_paths.insert(final_path.clone());
-
-        let mut file = File::create(&final_path)?;
         if !msg.raw_mime.is_empty() {
             file.write_all(&msg.raw_mime)?;
         } else {

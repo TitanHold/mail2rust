@@ -12,8 +12,16 @@ impl MmdfReader {
         mut reader: R,
         folder_path: Vec<String>,
     ) -> Result<Vec<EmailMessage>, Box<dyn std::error::Error>> {
+        const MAX_MMDF_BYTES: u64 = 128 * 1024 * 1024;
         let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
+        reader.by_ref().take(MAX_MMDF_BYTES + 1).read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) > MAX_MMDF_BYTES {
+            return Err(format!(
+                "MMDF input exceeds maximum in-memory parse limit ({} MiB)",
+                MAX_MMDF_BYTES / (1024 * 1024)
+            )
+            .into());
+        }
 
         let mut messages = Vec::new();
         let mut idx = 0;

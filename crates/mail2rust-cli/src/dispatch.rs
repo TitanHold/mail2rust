@@ -217,10 +217,10 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let dest_is_mbox = dest_ext == "mbox" || dest_ext == "gz";
 
             if dest_is_pst {
-                let max_pst_bytes = max_pst_size
-                    .as_deref()
-                    .and_then(|sz| parse_size_bytes(sz).ok())
-                    .unwrap_or(20 * 1024 * 1024 * 1024);
+                let max_pst_bytes = match max_pst_size.as_deref() {
+                    Some(sz) => parse_size_bytes(sz).map_err(|e| format!("Invalid --max-pst-size '{sz}': {e}"))?,
+                    None => 20 * 1024 * 1024 * 1024,
+                };
                 run_pst_conversion(
                     &cli,
                     &src,
@@ -268,19 +268,63 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let src = resolve_source(source.as_ref(), cli.pick, "Select Mail Source File or Directory")?;
             let dst = resolve_destination(destination.as_ref(), cli.pick, "pst", false, "Select Output PST File")?;
-            if *overwrite_pst && dst.exists() && !cli.dry_run {
-                info!(dest = ?dst, "Removing existing PST target (--overwrite-pst)");
-                std::fs::remove_file(&dst)?;
-            }
-            let effective_bytes = max_pst_size
-                .as_deref()
-                .and_then(|sz| parse_size_bytes(sz).ok())
-                .unwrap_or_else(|| max_pst_gb.saturating_mul(1024 * 1024 * 1024));
+            let effective_bytes = match max_pst_size.as_deref() {
+                Some(sz) => parse_size_bytes(sz).map_err(|e| format!("Invalid --max-pst-size '{sz}': {e}"))?,
+                None => max_pst_gb.saturating_mul(1024 * 1024 * 1024),
+            };
             let enc: PstEncryption = if !*compress && *encryption == CliPstEncryption::Permute {
                 PstEncryption::None
             } else {
                 (*encryption).into()
             };
+            if *overwrite_pst && dst.exists() && !cli.dry_run && split_by.is_none() && splits.is_none() {
+                if let Ok(meta) = std::fs::symlink_metadata(&dst)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!("Refusing to overwrite symlink '{}'", dst.display()).into());
+                }
+                let parent = dst
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("output.pst");
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_dst = parent.join(format!(".{fname}.{}.{nanos}.tmp", std::process::id()));
+                let res = run_pst_conversion(
+                    &cli,
+                    &src,
+                    &tmp_dst,
+                    effective_bytes,
+                    split_by.as_deref(),
+                    *splits,
+                    pst_root.as_deref(),
+                    *flatten,
+                    *cluster_threads,
+                    enc,
+                    password.as_deref(),
+                );
+                if let Err(err) = res {
+                    let _ = std::fs::remove_file(&tmp_dst);
+                    return Err(err);
+                }
+                if tmp_dst.exists() {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp_dst) {
+                        let _ = f.sync_all();
+                    }
+                    if let Err(err) = std::fs::rename(&tmp_dst, &dst) {
+                        let _ = std::fs::remove_file(&tmp_dst);
+                        return Err(format!(
+                            "Failed atomically replacing '{}' with converted PST: {err}",
+                            dst.display()
+                        )
+                        .into());
+                    }
+                }
+                return Ok(());
+            }
             run_pst_conversion(
                 &cli,
                 &src,
@@ -1026,9 +1070,14 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let listener = std::net::TcpListener::bind(format!("127.0.0.1:{}", port))?;
 
             if cfg!(windows) {
-                // Invoke url.dll directly without cmd.exe so '&' query separators in auth_url
-                // cannot split the command or invoke arbitrary commands.
-                let _ = std::process::Command::new("rundll32.exe")
+                // Invoke System32 rundll32.exe directly without cmd.exe so '&' query separators in auth_url
+                // cannot split the command and untrusted PATH/app-dir binaries cannot shadow System32.
+                let rundll32 = std::env::var_os("SystemRoot")
+                    .or_else(|| std::env::var_os("WINDIR"))
+                    .map(|r| PathBuf::from(r).join("System32").join("rundll32.exe"))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("rundll32.exe"));
+                let _ = std::process::Command::new(rundll32)
                     .args(["url.dll,FileProtocolHandler", &auth_url])
                     .spawn();
             } else if cfg!(target_os = "macos") {
@@ -1037,13 +1086,50 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = std::process::Command::new("xdg-open").arg(&auth_url).spawn();
             }
 
+            listener.set_nonblocking(true)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            let mut rejected_probes = 0usize;
+            const MAX_REJECTED_PROBES: usize = 32;
+            const MAX_OAUTH_REQ_BYTES: usize = 16 * 1024;
+
             let code = loop {
-                let (mut socket, _) = listener.accept()?;
+                if std::time::Instant::now() >= deadline {
+                    return Err("Timed out waiting for OAuth callback on loopback listener (300s)".into());
+                }
+                let mut socket = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let _ = socket.set_nonblocking(false);
                 let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(15)));
 
-                let mut buf = [0u8; 4096];
-                let n = std::io::Read::read(&mut socket, &mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match std::io::Read::read(&mut socket, &mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let remaining = MAX_OAUTH_REQ_BYTES.saturating_sub(req_buf.len());
+                            let take = n.min(remaining);
+                            req_buf.extend_from_slice(&chunk[..take]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                || req_buf.windows(2).any(|w| w == b"\n\n")
+                                || req_buf.len() >= MAX_OAUTH_REQ_BYTES
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
 
                 match parse_oauth_callback_request(&req, &state) {
                     Ok(code) => {
@@ -1063,11 +1149,19 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                     Err(OAuthCallbackError::Fatal(msg)) => {
+                        rejected_probes += 1;
                         let _ = std::io::Write::write_all(
                             &mut socket,
                             b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nOAuth callback rejected.",
                         );
-                        return Err(msg.into());
+                        tracing::warn!(reason = %msg, attempt = rejected_probes, "Rejected invalid OAuth callback probe; continuing to wait");
+                        if rejected_probes >= MAX_REJECTED_PROBES {
+                            return Err(format!(
+                                "Too many rejected OAuth callback requests ({rejected_probes}): {msg}"
+                            )
+                            .into());
+                        }
+                        continue;
                     }
                 }
             };

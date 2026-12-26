@@ -30,6 +30,176 @@ const MAX_ROLLBACK_RECEIPT_BYTES: usize = 10 * 1024 * 1024;
 const ROLLBACK_FILE_SUFFIX: &str = ".rollback.json";
 static ROLLBACK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "aarch64", target_arch = "arm")
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x20000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+fn apply_open_no_symlink(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+fn write_bytes_atomic_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (is_symlink_or_reparse(&meta) || !meta.file_type().is_file())
+    {
+        return Err(format!(
+            "refusing to overwrite symlink or non-regular file '{}'",
+            path.display()
+        ));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed creating parent directory for '{}': {e}", path.display()))?;
+    let seq = ROLLBACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("restore");
+    let tmp_path = parent.join(format!(".{fname}.{}.{nanos}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        apply_open_no_symlink(&mut opts);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed staging restore file for '{}': {e}", path.display()));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (is_symlink_or_reparse(&meta) || !meta.file_type().is_file())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "refusing to overwrite symlink or non-regular file '{}'",
+            path.display()
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed restoring '{}': {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn check_protected_roots(path_str: &str, protected_roots: &[PathBuf]) -> Result<(), Value> {
+    if protected_roots.is_empty() {
+        return Ok(());
+    }
+    let candidate = Path::new(path_str);
+    for root in protected_roots {
+        if guap_table::try_is_inside_root(candidate, root).unwrap_or(true) {
+            return Err(json!({
+                "code": -32003,
+                "message": format!(
+                    "SAFETY REFUSAL: path '{path_str}' falls inside protected root '{}' (or could not be safely validated)",
+                    root.display()
+                )
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn validate_write_targets_against_roots(args: &Value, keys: &[&str], protected_roots: &[PathBuf]) -> Result<(), Value> {
+    if protected_roots.is_empty() {
+        return Ok(());
+    }
+    for key in keys {
+        if let Some(p) = args
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            check_protected_roots(p, protected_roots)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_snapshot_id(snapshot_id: &str) -> bool {
     !snapshot_id.is_empty()
         && snapshot_id.len() <= MAX_SNAPSHOT_ID_LEN
@@ -187,7 +357,7 @@ fn read_verified_snapshot_file(
             snapshot.snapshot_id
         ))
     })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         return Err(JsonRpcError::policy_denied(format!(
             "SAFETY REFUSAL: rollback snapshot '{}' is not a regular file",
             snapshot.snapshot_id
@@ -199,7 +369,10 @@ fn read_verified_snapshot_file(
             snapshot.snapshot_id
         )));
     }
-    let file = File::open(&path).map_err(|_| {
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    apply_open_no_symlink(&mut open_opts);
+    let file = open_opts.open(&path).map_err(|_| {
         JsonRpcError::policy_denied(format!(
             "SAFETY REFUSAL: rollback snapshot '{}' could not be opened",
             snapshot.snapshot_id
@@ -211,7 +384,11 @@ fn read_verified_snapshot_file(
             snapshot.snapshot_id
         ))
     })?;
-    if !open_meta.file_type().is_file() || open_meta.len() > MAX_ROLLBACK_RECEIPT_BYTES as u64 {
+    if is_symlink_or_reparse(&open_meta)
+        || !open_meta.file_type().is_file()
+        || !same_file_identity(&meta, &open_meta)
+        || open_meta.len() > MAX_ROLLBACK_RECEIPT_BYTES as u64
+    {
         return Err(JsonRpcError::policy_denied(format!(
             "SAFETY REFUSAL: rollback snapshot '{}' is not a valid bounded regular file",
             snapshot.snapshot_id
@@ -1520,15 +1697,26 @@ fn build_legacy_dry_run_snapshot(tool_name: &str, arguments: &Value) -> Rollback
 }
 
 fn remove_path_if_exists(path: &Path) -> Result<(), McpToolError> {
-    if !path.exists() {
-        return Ok(());
-    }
-    if path.is_dir() {
-        std::fs::remove_dir_all(path).map_err(|e| {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(McpToolError::ExecutionFailed(format!(
+                "failed inspecting '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+    if is_symlink_or_reparse(&meta) || meta.file_type().is_file() {
+        // Never recurse into symlinks or Windows directory junctions; unlink the link itself.
+        fs::remove_file(path)
+            .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing '{}': {e}", path.display())))?;
+    } else if meta.file_type().is_dir() {
+        fs::remove_dir_all(path).map_err(|e| {
             McpToolError::ExecutionFailed(format!("failed removing directory '{}': {e}", path.display()))
         })?;
     } else {
-        std::fs::remove_file(path)
+        fs::remove_file(path)
             .map_err(|e| McpToolError::ExecutionFailed(format!("failed removing file '{}': {e}", path.display())))?;
     }
     Ok(())
@@ -1607,7 +1795,7 @@ fn rollback_legacy_tool(snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Va
                 let dest_path = Path::new(dest_str);
                 let mut removed_dest = false;
                 if let Some(bytes) = prev_dest_bytes {
-                    std::fs::write(dest_path, &bytes).map_err(|e| {
+                    write_bytes_atomic_no_symlink(dest_path, &bytes).map_err(|e| {
                         JsonRpcError::internal_error(format!("failed restoring destination '{}': {e}", dest_str))
                     })?;
                 } else {
@@ -1619,7 +1807,7 @@ fn rollback_legacy_tool(snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Va
                 if let Some(chk) = chk_str {
                     let chk_path = Path::new(chk);
                     if let Some(bytes) = prev_chk_bytes {
-                        std::fs::write(chk_path, &bytes).map_err(|e| {
+                        write_bytes_atomic_no_symlink(chk_path, &bytes).map_err(|e| {
                             JsonRpcError::internal_error(format!("failed restoring checkpoint '{}': {e}", chk))
                         })?;
                     } else {
@@ -1681,7 +1869,7 @@ fn rollback_legacy_tool(snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Va
             if !dry_run {
                 let csv_path = Path::new(csv_str);
                 if let Some(text) = prev_csv {
-                    std::fs::write(csv_path, text.as_bytes()).map_err(|e| {
+                    write_bytes_atomic_no_symlink(csv_path, text.as_bytes()).map_err(|e| {
                         JsonRpcError::internal_error(format!("failed restoring audit CSV '{}': {e}", csv_str))
                     })?;
                 } else {
@@ -1782,7 +1970,7 @@ fn rollback_legacy_tool(snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Va
             if !dry_run {
                 let dest_path = Path::new(dest_str);
                 if let Some(bytes) = prev_dest_bytes {
-                    std::fs::write(dest_path, &bytes).map_err(|e| {
+                    write_bytes_atomic_no_symlink(dest_path, &bytes).map_err(|e| {
                         JsonRpcError::internal_error(format!("failed restoring destination '{}': {e}", dest_str))
                     })?;
                 } else {
@@ -1905,6 +2093,15 @@ fn handle_jsonrpc_request_with_registry(
     policy: PolicyMode,
     registry: &Mutex<IssuedSnapshotRegistry>,
 ) -> Option<Value> {
+    handle_jsonrpc_request_with_registry_and_roots(req, policy, registry, &[])
+}
+
+fn handle_jsonrpc_request_with_registry_and_roots(
+    req: &Value,
+    policy: PolicyMode,
+    registry: &Mutex<IssuedSnapshotRegistry>,
+    protected_roots: &[PathBuf],
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = match req.get("method").and_then(|m| m.as_str()) {
         Some(m) => m,
@@ -2011,6 +2208,31 @@ fn handle_jsonrpc_request_with_registry(
                         })
                     });
                 }
+                if !protected_roots.is_empty()
+                    && arguments.get("dry_run").and_then(Value::as_bool) != Some(true)
+                    && let Err(err_obj) = validate_write_targets_against_roots(
+                        arguments,
+                        &[
+                            "destination",
+                            "destination_dir",
+                            "output",
+                            "output_dir",
+                            "output_csv",
+                            "output_manifest",
+                            "checkpoint_file",
+                            "export_path",
+                        ],
+                        protected_roots,
+                    )
+                {
+                    return id.map(|req_id| {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": err_obj
+                        })
+                    });
+                }
                 if let Some(schema) = legacy_tool_schema(tool_name)
                     && let Err(err) = validate_against_schema(&schema, arguments)
                 {
@@ -2088,7 +2310,7 @@ fn handle_jsonrpc_request_with_registry(
                     }),
                 })
             } else {
-                let reg = build_outlook_registry(policy);
+                let reg = build_outlook_registry(policy).with_protected_roots(protected_roots.to_vec());
                 let resp = reg.handle_jsonrpc_request(req);
                 if let Some(ref resp_val) = resp
                     && resp_val.get("error").is_none()
@@ -2320,6 +2542,15 @@ pub fn run_stdio_server_with_policy_and_rollback_dir(
     policy: PolicyMode,
     rollback_dir: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_stdio_server_with_policy_and_options(policy, rollback_dir, &[])
+}
+
+/// Runs the stdio JSON-RPC server loop with explicit `PolicyMode`, optional `--rollback-dir`, and `--protected-root` entries.
+pub fn run_stdio_server_with_policy_and_options(
+    policy: PolicyMode,
+    rollback_dir: Option<&Path>,
+    protected_roots: &[PathBuf],
+) -> Result<(), Box<dyn std::error::Error>> {
     let registry = match rollback_dir {
         Some(dir) => Mutex::new(IssuedSnapshotRegistry::with_dir(dir)?),
         None => Mutex::new(IssuedSnapshotRegistry::default()),
@@ -2352,7 +2583,9 @@ pub fn run_stdio_server_with_policy_and_rollback_dir(
         if !trimmed.is_empty() {
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(req) => {
-                    if let Some(resp) = handle_jsonrpc_request_with_registry(&req, policy, &registry) {
+                    if let Some(resp) =
+                        handle_jsonrpc_request_with_registry_and_roots(&req, policy, &registry, protected_roots)
+                    {
                         let out_str = serde_json::to_string(&resp)?;
                         writeln!(writer, "{}", out_str)?;
                         writer.flush()?;

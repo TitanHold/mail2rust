@@ -434,14 +434,42 @@ impl<R: Read + Seek> PstReader<R> {
 
     /// Reads a node's `ParsedPropertyContext`, resolving `XBLOCK` streams and subnode-backed HNIDs.
     pub fn read_property_context(&mut self, bid_data: u64, bid_sub: u64) -> Option<ParsedPropertyContext> {
+        const MAX_PST_SUBNODE_BYTES: usize = 128 * 1024 * 1024;
         let block = self.read_data_stream(bid_data)?;
         if bid_sub == 0 {
             return ParsedPropertyContext::parse(&block);
         }
         let subnodes = self.read_subnodes(bid_sub);
         let mut sub_bytes: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut bid_cache: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut total_subnode_bytes: usize = 0;
         for sn in &subnodes {
+            if let Some(cached) = bid_cache.get(&sn.bid_data) {
+                let next = total_subnode_bytes.saturating_add(cached.len());
+                if next > MAX_PST_SUBNODE_BYTES {
+                    tracing::warn!(
+                        bid = sn.bid_data,
+                        limit = MAX_PST_SUBNODE_BYTES,
+                        "PST subnode cumulative byte budget exceeded; stopping subnode materialization"
+                    );
+                    break;
+                }
+                total_subnode_bytes = next;
+                sub_bytes.insert(sn.nid, cached.clone());
+                continue;
+            }
             if let Some(data) = self.read_data_stream(sn.bid_data) {
+                let next = total_subnode_bytes.saturating_add(data.len());
+                if next > MAX_PST_SUBNODE_BYTES {
+                    tracing::warn!(
+                        bid = sn.bid_data,
+                        limit = MAX_PST_SUBNODE_BYTES,
+                        "PST subnode cumulative byte budget exceeded; stopping subnode materialization"
+                    );
+                    break;
+                }
+                total_subnode_bytes = next;
+                bid_cache.insert(sn.bid_data, data.clone());
                 sub_bytes.insert(sn.nid, data);
             }
         }
@@ -577,6 +605,8 @@ impl<R: Read + Seek> PstReader<R> {
     }
 
     pub fn read_all_messages(&mut self) -> io::Result<Vec<EmailMessage>> {
+        const MAX_PST_TOTAL_MATERIALIZED_BYTES: usize = 512 * 1024 * 1024;
+        let mut materialized_bytes: usize = 0;
         let mut messages = Vec::new();
         let folder_paths = self.read_folder_paths();
         let nodes = self.nbt_nodes.clone();
@@ -585,6 +615,15 @@ impl<R: Read + Seek> PstReader<R> {
         for node in &nodes {
             if node.nid == NID_MESSAGE_STORE || node.nid == NID_NAME_TO_ID_MAP || node.nid == NID_ROOT_FOLDER {
                 continue;
+            }
+            if materialized_bytes >= MAX_PST_TOTAL_MATERIALIZED_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "PST cumulative decoded message budget exceeded ({} MiB); aborting to prevent OOM",
+                        MAX_PST_TOTAL_MATERIALIZED_BYTES / (1024 * 1024)
+                    ),
+                ));
             }
             if let Some(pc) = self.resolve_message_pc(node.bid_data, node.bid_sub) {
                 let subject = pc.get_string_w(PR_SUBJECT_W).or_else(|| pc.get_string_a(PR_SUBJECT_A));
@@ -612,6 +651,13 @@ impl<R: Read + Seek> PstReader<R> {
                     if msg.attachments.is_empty() && !attachments.is_empty() {
                         msg.attachments = attachments;
                     }
+                    let msg_bytes = msg
+                        .body_text
+                        .len()
+                        .saturating_add(msg.body_html.as_ref().map_or(0, String::len))
+                        .saturating_add(msg.subject.len())
+                        .saturating_add(msg.attachments.iter().map(|a| a.data.len()).sum::<usize>());
+                    materialized_bytes = materialized_bytes.saturating_add(msg_bytes);
                     messages.push(msg);
                 }
             }
@@ -702,8 +748,11 @@ impl<R: Read + Seek> PstReader<R> {
             }
         }
 
+        const MAX_PST_MSG_ATTACHMENT_BYTES: usize = 128 * 1024 * 1024;
+        let mut att_bytes_total: usize = 0;
         for sn in &subnodes {
             if (sn.nid & 0x1F) == NID_TYPE_ATTACHMENT as u32
+                && att_bytes_total < MAX_PST_MSG_ATTACHMENT_BYTES
                 && let Some(pc) = self.read_property_context(sn.bid_data, sn.bid_sub)
             {
                 let filename = pc
@@ -717,6 +766,16 @@ impl<R: Read + Seek> PstReader<R> {
                     .unwrap_or_else(|| "application/octet-stream".to_string());
                 let content_id = pc.get_string_any(0x3712).filter(|s| !s.is_empty());
                 let data = pc.get_binary(PR_ATTACH_DATA_BIN).unwrap_or_default();
+                let next_total = att_bytes_total.saturating_add(data.len());
+                if next_total > MAX_PST_MSG_ATTACHMENT_BYTES {
+                    tracing::warn!(
+                        nid = sn.nid,
+                        limit = MAX_PST_MSG_ATTACHMENT_BYTES,
+                        "PST attachment cumulative byte budget exceeded; skipping remaining attachments"
+                    );
+                    break;
+                }
+                att_bytes_total = next_total;
                 attachments.push(Attachment::new(filename, mime, data, content_id));
             }
         }
@@ -838,6 +897,8 @@ impl<R: Read + Seek> PstReader<R> {
 
         // Guard against unbounded memory allocation on massive containers
         const MAX_CARVE_BYTES: u64 = 256 * 1024 * 1024; // 256 MB threshold
+        const MAX_CARVED_MESSAGES: usize = 50_000;
+        const MAX_CARVED_TOTAL_BYTES: usize = 256 * 1024 * 1024;
         if stream_len > MAX_CARVE_BYTES {
             info!(
                 size = stream_len,
@@ -848,40 +909,49 @@ impl<R: Read + Seek> PstReader<R> {
         }
 
         let mut data = Vec::with_capacity(stream_len as usize);
-        self.reader.read_to_end(&mut data)?;
+        self.reader.by_ref().take(MAX_CARVE_BYTES + 1).read_to_end(&mut data)?;
+        if (data.len() as u64) > MAX_CARVE_BYTES {
+            return Ok(Vec::new());
+        }
 
         let mut recovered = Vec::new();
+        let mut carved_bytes: usize = 0;
+        let mut dep_buf: Vec<u8> = Vec::with_capacity(4096);
         // MS-PST blocks are 64-byte aligned; round up past the 564-byte header (576 = 0 mod 64).
         let mut offset = PST_HEADER_SIZE.div_ceil(64) * 64;
 
-        while offset + 6 < data.len() {
-            // Check for direct or permuted 0xBC (Property Context)
-            let chunk = if offset + 4096 <= data.len() {
-                data[offset..offset + 4096].to_vec()
-            } else {
-                data[offset..].to_vec()
-            };
+        while offset + 6 < data.len() && recovered.len() < MAX_CARVED_MESSAGES && carved_bytes < MAX_CARVED_TOTAL_BYTES
+        {
+            let end = offset.saturating_add(4096).min(data.len());
+            let chunk = &data[offset..end];
 
             // Test raw
-            if let Some(pc) = ParsedPropertyContext::parse(&chunk)
+            if let Some(pc) = ParsedPropertyContext::parse(chunk)
                 && (pc.get_string_w(PR_SUBJECT_W).is_some() || pc.get_string_w(PR_BODY_W).is_some())
             {
                 let msg = self.build_email_message(offset as u32, 0, &pc, vec!["Recovered Items".to_string()], &[]);
+                carved_bytes = carved_bytes
+                    .saturating_add(msg.body_text.len())
+                    .saturating_add(msg.subject.len());
                 recovered.push(msg);
-                offset += 64;
+                offset = offset.saturating_add(chunk.len().div_ceil(64) * 64);
                 continue;
             }
 
             // Test depermuted
             if self.crypt_method == 0x01 || data[offset] == crate::ndb::MPBB[0xBC] {
-                let mut dep = chunk.clone();
-                depermute_bytes(&mut dep);
-                if let Some(pc) = ParsedPropertyContext::parse(&dep)
+                dep_buf.clear();
+                dep_buf.extend_from_slice(chunk);
+                depermute_bytes(&mut dep_buf);
+                if let Some(pc) = ParsedPropertyContext::parse(&dep_buf)
                     && (pc.get_string_w(PR_SUBJECT_W).is_some() || pc.get_string_w(PR_BODY_W).is_some())
                 {
                     let msg = self.build_email_message(offset as u32, 0, &pc, vec!["Recovered Items".to_string()], &[]);
+                    carved_bytes = carved_bytes
+                        .saturating_add(msg.body_text.len())
+                        .saturating_add(msg.subject.len());
                     recovered.push(msg);
-                    offset += 64;
+                    offset = offset.saturating_add(chunk.len().div_ceil(64) * 64);
                     continue;
                 }
             }

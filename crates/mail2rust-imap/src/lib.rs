@@ -253,11 +253,22 @@ impl ImapClient {
         };
         let timeout = std::time::Duration::from_secs(15);
         use std::net::ToSocketAddrs;
-        let socket_addr = address
+        let resolved: Vec<_> = address
             .to_socket_addrs()
             .map_err(|e| ImapClientError::ConnectionFailed(format!("Failed to resolve {}: {}", address, e)))?
-            .next()
+            .collect();
+        let socket_addr = *resolved
+            .first()
             .ok_or_else(|| ImapClientError::ConnectionFailed(format!("No IP addresses resolved for {}", address)))?;
+        if !self.config.use_tls
+            && let Some(non_lb) = resolved.iter().find(|a| !a.ip().is_loopback())
+        {
+            return Err(ImapClientError::TlsError(format!(
+                "Refusing plaintext IMAP connection (use_tls=false) to '{}' because it resolved to non-loopback address {}",
+                self.config.host,
+                non_lb.ip()
+            )));
+        }
 
         let tcp_stream = TcpStream::connect_timeout(&socket_addr, timeout)
             .map_err(|e| ImapClientError::ConnectionFailed(format!("Failed to connect to {}: {}", address, e)))?;

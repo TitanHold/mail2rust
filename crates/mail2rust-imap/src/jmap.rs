@@ -570,25 +570,50 @@ pub fn jmap_item_to_email_message(item: JmapEmailItem, mailbox_map: &HashMap<Str
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&Utc)))
         .unwrap_or_else(Utc::now);
 
+    const MAX_JMAP_ASSEMBLED_BODY_BYTES: usize = 32 * 1024 * 1024;
+    let mut assembled_bytes: usize = 0;
+
     let mut body_text = String::new();
     if let Some(ref text_parts) = item.text_body {
+        let mut seen_text_parts = std::collections::HashSet::new();
         for part in text_parts {
             if let Some(ref pid) = part.part_id
+                && seen_text_parts.insert(pid.as_str())
                 && let Some(val) = item.body_values.get(pid)
             {
+                let next = assembled_bytes.saturating_add(val.value.len());
+                if next > MAX_JMAP_ASSEMBLED_BODY_BYTES {
+                    tracing::warn!(
+                        limit = MAX_JMAP_ASSEMBLED_BODY_BYTES,
+                        "JMAP assembled text body exceeded safety budget; truncating remaining parts"
+                    );
+                    break;
+                }
                 body_text.push_str(&val.value);
+                assembled_bytes = next;
             }
         }
     }
 
     let mut body_html = None;
     if let Some(ref html_parts) = item.html_body {
+        let mut seen_html_parts = std::collections::HashSet::new();
         let mut html_str = String::new();
         for part in html_parts {
             if let Some(ref pid) = part.part_id
+                && seen_html_parts.insert(pid.as_str())
                 && let Some(val) = item.body_values.get(pid)
             {
+                let next = assembled_bytes.saturating_add(val.value.len());
+                if next > MAX_JMAP_ASSEMBLED_BODY_BYTES {
+                    tracing::warn!(
+                        limit = MAX_JMAP_ASSEMBLED_BODY_BYTES,
+                        "JMAP assembled HTML body exceeded safety budget; truncating remaining parts"
+                    );
+                    break;
+                }
                 html_str.push_str(&val.value);
+                assembled_bytes = next;
             }
         }
         if !html_str.is_empty() {
@@ -775,12 +800,28 @@ pub(crate) fn connect_tcp_with_timeout(
     connect_addr: &str,
     total_timeout: std::time::Duration,
 ) -> Result<TcpStream, Box<dyn std::error::Error>> {
+    connect_tcp_with_timeout_policy(connect_addr, total_timeout, false)
+}
+
+fn connect_tcp_with_timeout_policy(
+    connect_addr: &str,
+    total_timeout: std::time::Duration,
+    require_loopback: bool,
+) -> Result<TcpStream, Box<dyn std::error::Error>> {
     use std::net::ToSocketAddrs;
     use std::time::{Duration, Instant};
 
     let mut addrs: Vec<_> = connect_addr.to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(format!("No IP addresses resolved for {}", connect_addr).into());
+    }
+    if require_loopback && let Some(non_lb) = addrs.iter().find(|a| !a.ip().is_loopback()) {
+        return Err(format!(
+            "Refusing plaintext HTTP connection to '{}' because it resolved to non-loopback address {}",
+            connect_addr,
+            non_lb.ip()
+        )
+        .into());
     }
     // Prefer IPv4 before IPv6 so dual-stack localhost doesn't stall on an unbound [::1] listener.
     addrs.sort_by_key(|a| !a.is_ipv4());
@@ -839,34 +880,82 @@ pub(crate) fn parse_http_status_line(header_part: &str) -> Result<u16, String> {
     Ok(code)
 }
 
-fn is_chunked_body_complete(body: &[u8]) -> bool {
-    let mut rest = body;
-    while let Some(nl) = find_subsequence(rest, b"\r\n") {
-        let Ok(size_line) = std::str::from_utf8(&rest[..nl]) else {
-            return false;
-        };
-        let hex_str = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(hex_str, 16) else {
-            return false;
-        };
-        let Some(data_start) = nl.checked_add(2) else {
-            return false;
-        };
-        if size == 0 {
-            let trailer = &rest[data_start..];
-            return trailer == b"\r\n"
-                || trailer.starts_with(b"\r\n")
-                || find_subsequence(trailer, b"\r\n\r\n").is_some();
+enum ChunkState {
+    SizeLine,
+    Data(usize),
+    DataCrlf,
+    Trailer,
+    Complete,
+}
+
+struct ChunkedBodyTracker {
+    cursor: usize,
+    state: ChunkState,
+}
+
+impl ChunkedBodyTracker {
+    fn new(body_start: usize) -> Self {
+        Self {
+            cursor: body_start,
+            state: ChunkState::SizeLine,
         }
-        let Some(next) = data_start.checked_add(size).and_then(|v| v.checked_add(2)) else {
-            return false;
-        };
-        if next > rest.len() {
-            return false;
-        }
-        rest = &rest[next..];
     }
-    false
+
+    fn advance(&mut self, buf: &[u8]) -> Result<bool, String> {
+        loop {
+            match self.state {
+                ChunkState::Complete => return Ok(true),
+                ChunkState::SizeLine => {
+                    let rest = &buf[self.cursor..];
+                    let Some(nl) = find_subsequence(rest, b"\r\n") else {
+                        return Ok(false);
+                    };
+                    let size_line = std::str::from_utf8(&rest[..nl])
+                        .map_err(|_| "Malformed HTTP chunk size line (non-UTF-8)".to_string())?;
+                    let hex_str = size_line.split(';').next().unwrap_or("").trim();
+                    let size = usize::from_str_radix(hex_str, 16)
+                        .map_err(|_| format!("Malformed HTTP chunk size '{hex_str}'"))?;
+                    self.cursor = self
+                        .cursor
+                        .checked_add(nl + 2)
+                        .ok_or_else(|| "HTTP chunk cursor overflow".to_string())?;
+                    self.state = if size == 0 {
+                        ChunkState::Trailer
+                    } else {
+                        ChunkState::Data(size)
+                    };
+                }
+                ChunkState::Data(rem) => {
+                    let avail = buf.len().saturating_sub(self.cursor);
+                    if avail < rem {
+                        self.cursor += avail;
+                        self.state = ChunkState::Data(rem - avail);
+                        return Ok(false);
+                    }
+                    self.cursor += rem;
+                    self.state = ChunkState::DataCrlf;
+                }
+                ChunkState::DataCrlf => {
+                    if buf.len().saturating_sub(self.cursor) < 2 {
+                        return Ok(false);
+                    }
+                    if &buf[self.cursor..self.cursor + 2] != b"\r\n" {
+                        return Err("Malformed HTTP chunk terminator (expected CRLF)".to_string());
+                    }
+                    self.cursor += 2;
+                    self.state = ChunkState::SizeLine;
+                }
+                ChunkState::Trailer => {
+                    let trailer = &buf[self.cursor..];
+                    if trailer.starts_with(b"\r\n") || find_subsequence(trailer, b"\r\n\r\n").is_some() {
+                        self.state = ChunkState::Complete;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn read_http_response<R: Read>(
@@ -877,7 +966,7 @@ pub(crate) fn read_http_response<R: Read>(
     let mut buf = [0u8; 4096];
     let mut header_info: Option<(usize, usize)> = None;
     let mut expected_total_len = None;
-    let mut is_chunked = false;
+    let mut chunk_tracker: Option<ChunkedBodyTracker> = None;
 
     loop {
         let n = stream.read(&mut buf)?;
@@ -897,15 +986,25 @@ pub(crate) fn read_http_response<R: Read>(
             if let Some((header_end, sep_len)) = header_split {
                 header_info = Some((header_end, sep_len));
                 let header_part = String::from_utf8_lossy(&raw_response[..header_end]);
-                let mut parsed_cl = None;
+                let mut is_chunked = false;
+                let mut parsed_cl: Option<usize> = None;
                 for line in header_part.lines() {
                     let lower = line.to_ascii_lowercase();
-                    if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-                        is_chunked = true;
-                    } else if lower.starts_with("content-length:")
-                        && let Some(val_str) = line.split(':').nth(1)
-                        && let Ok(cl) = val_str.trim().parse::<usize>()
-                    {
+                    if lower.starts_with("transfer-encoding:") {
+                        if lower.contains("chunked") {
+                            is_chunked = true;
+                        }
+                    } else if lower.starts_with("content-length:") {
+                        let val_str = line
+                            .split_once(':')
+                            .map(|(_, v)| v.trim())
+                            .ok_or_else(|| "Malformed HTTP Content-Length header".to_string())?;
+                        if val_str.is_empty() || !val_str.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(format!("Malformed HTTP Content-Length header value '{val_str}'").into());
+                        }
+                        let cl = val_str
+                            .parse::<usize>()
+                            .map_err(|_| format!("Invalid HTTP Content-Length value '{val_str}'"))?;
                         let total = header_end
                             .checked_add(sep_len)
                             .and_then(|v| v.checked_add(cl))
@@ -917,10 +1016,22 @@ pub(crate) fn read_http_response<R: Read>(
                             )
                             .into());
                         }
+                        if let Some(prev) = parsed_cl
+                            && prev != total
+                        {
+                            return Err("Conflicting HTTP Content-Length headers rejected (RFC 9112 §6.3)".into());
+                        }
                         parsed_cl = Some(total);
                     }
                 }
-                if !is_chunked {
+                if is_chunked && parsed_cl.is_some() {
+                    return Err(
+                        "HTTP response contains both Transfer-Encoding and Content-Length (RFC 9112 §6.3)".into(),
+                    );
+                }
+                if is_chunked {
+                    chunk_tracker = Some(ChunkedBodyTracker::new(header_end + sep_len));
+                } else {
                     expected_total_len = parsed_cl;
                 }
             }
@@ -932,9 +1043,8 @@ pub(crate) fn read_http_response<R: Read>(
             break;
         }
 
-        if is_chunked
-            && let Some((header_end, sep_len)) = header_info
-            && is_chunked_body_complete(&raw_response[header_end + sep_len..])
+        if let Some(ref mut tracker) = chunk_tracker
+            && tracker.advance(&raw_response)?
         {
             break;
         }
@@ -952,7 +1062,11 @@ fn http_request(
 ) -> Result<(u16, String), Box<dyn std::error::Error>> {
     let target = parse_and_validate_http_request(method, url_str, auth_bearer)?;
 
-    let tcp_stream = connect_tcp_with_timeout(&target.connect_addr, std::time::Duration::from_secs(15))?;
+    let tcp_stream = connect_tcp_with_timeout_policy(
+        &target.connect_addr,
+        std::time::Duration::from_secs(15),
+        !target.is_https,
+    )?;
     tcp_stream.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
     tcp_stream.set_write_timeout(Some(std::time::Duration::from_secs(20)))?;
 
@@ -1542,5 +1656,68 @@ mod tests {
         assert!(parse_http_status_line("NOTHTTP 200 OK").is_err());
         assert!(parse_http_status_line("HTTP/1.1 abc OK").is_err());
         assert!(parse_http_status_line("HTTP/1.1 999 Weird").is_err());
+    }
+
+    #[test]
+    fn test_read_http_response_rejects_malformed_and_conflicting_content_length() {
+        let mut malformed = std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 10, 20\r\n\r\nhello");
+        assert!(read_http_response(&mut malformed, 1024).is_err());
+
+        let mut conflicting =
+            std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello");
+        assert!(read_http_response(&mut conflicting, 1024).is_err());
+
+        let mut smuggle = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+        );
+        assert!(read_http_response(&mut smuggle, 1024).is_err());
+
+        let mut chunked_ok =
+            std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+        let resp = read_http_response(&mut chunked_ok, 1024).unwrap();
+        assert!(resp.ends_with(b"0\r\n\r\n"));
+    }
+
+    #[test]
+    fn test_jmap_deduplicates_shared_part_id() {
+        let mut body_values = HashMap::new();
+        body_values.insert(
+            "1".to_string(),
+            JmapBodyValue {
+                value: "A".repeat(1024),
+                is_encoding_problem: false,
+                is_truncated: false,
+            },
+        );
+        let item = JmapEmailItem {
+            id: "m1".to_string(),
+            blob_id: None,
+            thread_id: None,
+            mailbox_ids: HashMap::new(),
+            keywords: HashMap::new(),
+            size: None,
+            received_at: None,
+            message_id: None,
+            subject: Some("test".to_string()),
+            from: None,
+            to: None,
+            cc: None,
+            text_body: Some(
+                (0..1000)
+                    .map(|_| JmapBodyPart {
+                        part_id: Some("1".to_string()),
+                        blob_id: None,
+                        size: None,
+                        mime_type: None,
+                    })
+                    .collect(),
+            ),
+            html_body: None,
+            body_values,
+            attachments: None,
+        };
+        let mailbox_map = HashMap::new();
+        let msg = jmap_item_to_email_message(item, &mailbox_map);
+        assert_eq!(msg.body_text.len(), 1024);
     }
 }

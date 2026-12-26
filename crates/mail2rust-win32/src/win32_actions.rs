@@ -39,7 +39,7 @@ impl Win32App {
         if self.suppress_sync.load(Ordering::SeqCst) {
             return;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.open_mailbox_path = self.path_edit.text().unwrap_or_default();
         st.search_query = self.wb_pg.search_edit.text().unwrap_or_default();
 
@@ -156,7 +156,7 @@ impl Win32App {
 
     fn populate_controls_from_state(&self) {
         self.suppress_sync.store(true, Ordering::SeqCst);
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.path_edit.set_text(&st.open_mailbox_path);
         let _ = self.wb_pg.search_edit.set_text(&st.search_query);
 
@@ -241,7 +241,7 @@ impl Win32App {
 
     fn refresh_folders_combo(&self) {
         let mut names = vec!["All Mail".to_string()];
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for f in &st.folders {
             let label = if f.unread_count > 0 {
                 format!("{} ({}/{})", f.name, f.unread_count, f.message_count)
@@ -345,7 +345,7 @@ impl Win32App {
     }
 
     fn refresh_preview(&self) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let text = match st.get_selected_message() {
             Some(msg) => Self::format_message_preview(msg, st.preview_tab),
             None => "Select a message from the list to inspect its body, headers, MAPI tags, and hashes.".to_string(),
@@ -354,7 +354,7 @@ impl Win32App {
     }
 
     fn refresh_message_list(&self) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let filtered = st.filtered_messages();
         let mut ids = Vec::with_capacity(filtered.len());
 
@@ -399,14 +399,14 @@ impl Win32App {
                     .add(&[bates_or_id, imp, &flags, &from, subj, &date_str, &size_str], None, ());
         }
         self.wb_pg.list.set_redraw(true);
-        *self.displayed_ids.lock().unwrap() = ids;
+        *self.displayed_ids.lock().unwrap_or_else(|e| e.into_inner()) = ids;
         self.refresh_status_bar(&st);
         drop(st);
         self.refresh_preview();
     }
 
     fn refresh_outlook_grid(&self, rebuild_cols: bool) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.outlook_pg.list.set_redraw(false);
         let _ = self.outlook_pg.list.items().delete_all();
 
@@ -464,12 +464,17 @@ impl Win32App {
     }
 
     fn open_mailbox_file_dialog(&self) {
-        let initial = self.state.lock().unwrap().open_mailbox_path.clone();
+        let initial = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_mailbox_path
+            .clone();
         if let Ok(Some(picked)) =
             pick_open_file(self.wnd.hwnd(), "Open Mailbox File", MAIL_OPEN_FILTERS, Some(&initial))
         {
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.open_mailbox_path = picked.to_string_lossy().to_string();
                 st.execute_open_mailbox();
             }
@@ -479,14 +484,19 @@ impl Win32App {
     }
 
     fn open_mailbox_folder_dialog(&self) {
-        let initial = self.state.lock().unwrap().open_mailbox_path.clone();
+        let initial = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_mailbox_path
+            .clone();
         if let Ok(Some(picked)) = pick_folder(
             self.wnd.hwnd(),
             "Open Mailbox Directory (Maildir, Thunderbird Profile, EML Tree)",
             Some(&initial),
         ) {
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.open_mailbox_path = picked.to_string_lossy().to_string();
                 st.execute_open_mailbox();
             }
@@ -502,13 +512,13 @@ impl Win32App {
             self2.layout_active_tab_page(0);
 
             let mut should_pick = false;
-            if let Some(launch) = self2.launch.lock().unwrap().take() {
+            if let Some(launch) = self2.launch.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 if let Some(p) = launch.path {
-                    let mut st = self2.state.lock().unwrap();
+                    let mut st = self2.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.open_mailbox_path = p.to_string_lossy().to_string();
                     st.execute_open_mailbox();
                 } else if launch.sample {
-                    self2.state.lock().unwrap().load_sample_data();
+                    self2.state.lock().unwrap_or_else(|e| e.into_inner()).load_sample_data();
                 } else if launch.pick {
                     should_pick = true;
                 }
@@ -561,7 +571,10 @@ impl Win32App {
             let app = self.clone();
             self.btn_ingest.on().bn_clicked(move || {
                 app.sync_controls_to_state();
-                app.state.lock().unwrap().execute_open_mailbox();
+                app.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .execute_open_mailbox();
                 app.refresh_all_views();
                 Ok(())
             });
@@ -569,7 +582,7 @@ impl Win32App {
         {
             let app = self.clone();
             self.btn_sample.on().bn_clicked(move || {
-                app.state.lock().unwrap().load_sample_data();
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).load_sample_data();
                 app.refresh_all_views();
                 Ok(())
             });
@@ -591,7 +604,7 @@ impl Win32App {
                 }
                 let sel_idx = app.wb_pg.folder_combo.items().selected_index().unwrap_or(0) as usize;
                 {
-                    let mut st = app.state.lock().unwrap();
+                    let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.active_folder = if sel_idx == 0 {
                         "All Mail".to_string()
                     } else {
@@ -620,7 +633,7 @@ impl Win32App {
             let app = self.clone();
             self.wb_pg.btn_clear_search.on().bn_clicked(move || {
                 let _ = app.wb_pg.search_edit.set_text("");
-                app.state.lock().unwrap().search_query.clear();
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).search_query.clear();
                 app.refresh_message_list();
                 Ok(())
             });
@@ -633,7 +646,7 @@ impl Win32App {
         ] {
             let app = self.clone();
             button.on().bn_clicked(move || {
-                app.state.lock().unwrap().preview_tab = ptab;
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).preview_tab = ptab;
                 app.refresh_preview();
                 Ok(())
             });
@@ -643,7 +656,7 @@ impl Win32App {
             self.wb_pg.btn_copy_preview.on().bn_clicked(move || {
                 let txt = app.wb_pg.preview_edit.text().unwrap_or_default();
                 if copy_to_clipboard(&txt) {
-                    let mut st = app.state.lock().unwrap();
+                    let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.status_message = "Copied preview text to clipboard.".to_string();
                     app.refresh_status_bar(&st);
                 }
@@ -653,7 +666,7 @@ impl Win32App {
         {
             let app = self.clone();
             self.wb_pg.btn_toggle_sel.on().bn_clicked(move || {
-                let mut st = app.state.lock().unwrap();
+                let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(id) = st.selected_message_id.clone()
                     && !st.selected_message_ids.remove(&id)
                 {
@@ -668,9 +681,9 @@ impl Win32App {
             let app = self.clone();
             self.wb_pg.list.on().lvn_item_changed(move |p| {
                 if p.uNewState.has(co::LVIS::SELECTED) && p.iItem >= 0 {
-                    let ids = app.displayed_ids.lock().unwrap();
+                    let ids = app.displayed_ids.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(id) = ids.get(p.iItem as usize).cloned() {
-                        app.state.lock().unwrap().selected_message_id = Some(id);
+                        app.state.lock().unwrap_or_else(|e| e.into_inner()).selected_message_id = Some(id);
                         drop(ids);
                         app.refresh_preview();
                     }
@@ -690,7 +703,7 @@ impl Win32App {
                     6 => SortColumn::Size,
                     _ => SortColumn::Date,
                 };
-                app.state.lock().unwrap().toggle_sort(col);
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).toggle_sort(col);
                 app.refresh_message_list();
                 Ok(())
             });
@@ -701,7 +714,7 @@ impl Win32App {
             let app = self.clone();
             self.export_pg.btn_browse_dest.on().bn_clicked(move || {
                 app.sync_controls_to_state();
-                let fmt = app.state.lock().unwrap().export_format;
+                let fmt = app.state.lock().unwrap_or_else(|e| e.into_inner()).export_format;
                 let picked = match fmt {
                     ExportFormat::Pst => pick_save_file(
                         app.wnd.hwnd(),
@@ -722,7 +735,7 @@ impl Win32App {
                 if let Ok(Some(p)) = picked {
                     let s = p.to_string_lossy().to_string();
                     let _ = app.export_pg.dest_edit.set_text(&s);
-                    app.state.lock().unwrap().pst_dest_path = s;
+                    app.state.lock().unwrap_or_else(|e| e.into_inner()).pst_dest_path = s;
                 }
                 Ok(())
             });
@@ -731,7 +744,7 @@ impl Win32App {
             let app = self.clone();
             self.export_pg.btn_export.on().bn_clicked(move || {
                 app.sync_controls_to_state();
-                let mut st = app.state.lock().unwrap();
+                let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.execute_export();
                 let txt = to_crlf(st.pst_status_message.as_deref().unwrap_or(""));
                 app.refresh_status_bar(&st);
@@ -744,7 +757,7 @@ impl Win32App {
             let app = self.clone();
             self.export_pg.btn_auto_split.on().bn_clicked(move || {
                 app.sync_controls_to_state();
-                let mut st = app.state.lock().unwrap();
+                let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.execute_auto_split();
                 let txt = to_crlf(st.pst_status_message.as_deref().unwrap_or(""));
                 app.refresh_status_bar(&st);
@@ -774,7 +787,7 @@ impl Win32App {
             self.imap_pg.btn_connect.on().bn_clicked(move || {
                 app.sync_controls_to_state();
                 let msg = {
-                    let mut st = app.state.lock().unwrap();
+                    let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.execute_imap_connect();
                     to_crlf(st.imap_status.as_deref().unwrap_or(""))
                 };
@@ -787,7 +800,7 @@ impl Win32App {
             let app = self.clone();
             self.imap_pg.btn_sync.on().bn_clicked(move || {
                 app.sync_controls_to_state();
-                let mut st = app.state.lock().unwrap();
+                let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.execute_imap_sync();
                 let msg = to_crlf(st.imap_sync_status.as_deref().unwrap_or(""));
                 app.refresh_status_bar(&st);
@@ -805,7 +818,7 @@ impl Win32App {
                     pick_open_files(app.wnd.hwnd(), "Add Source Mailbox File(s)", MAIL_OPEN_FILTERS, None)
                     && !paths.is_empty()
                 {
-                    let mut st = app.state.lock().unwrap();
+                    let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     for p in paths {
                         let s = p.to_string_lossy().to_string();
                         if !st.merge_source_paths.contains(&s) {
@@ -823,7 +836,7 @@ impl Win32App {
             let app = self.clone();
             self.merge_pg.btn_add_folder.on().bn_clicked(move || {
                 if let Ok(Some(p)) = pick_folder(app.wnd.hwnd(), "Add Source Mailbox Directory", None) {
-                    let mut st = app.state.lock().unwrap();
+                    let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     let s = p.to_string_lossy().to_string();
                     if !st.merge_source_paths.contains(&s) {
                         st.merge_source_paths.push(s);
@@ -838,7 +851,7 @@ impl Win32App {
         {
             let app = self.clone();
             self.merge_pg.btn_add_samples.on().bn_clicked(move || {
-                let mut st = app.state.lock().unwrap();
+                let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                 for cand in [
                     "samples/takeout/sample_google_takeout.zip",
                     "samples/maildir",
@@ -864,7 +877,11 @@ impl Win32App {
         {
             let app = self.clone();
             self.merge_pg.btn_clear.on().bn_clicked(move || {
-                app.state.lock().unwrap().merge_source_paths.clear();
+                app.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .merge_source_paths
+                    .clear();
                 let _ = app.merge_pg.sources_edit.set_text("");
                 Ok(())
             });
@@ -873,7 +890,7 @@ impl Win32App {
             let app = self.clone();
             self.merge_pg.btn_browse_dest.on().bn_clicked(move || {
                 app.sync_controls_to_state();
-                let fmt = app.state.lock().unwrap().merge_export_format;
+                let fmt = app.state.lock().unwrap_or_else(|e| e.into_inner()).merge_export_format;
                 let picked = match fmt {
                     ExportFormat::Pst => pick_save_file(
                         app.wnd.hwnd(),
@@ -894,7 +911,7 @@ impl Win32App {
                 if let Ok(Some(p)) = picked {
                     let s = p.to_string_lossy().to_string();
                     let _ = app.merge_pg.dest_edit.set_text(&s);
-                    app.state.lock().unwrap().merge_dest_path = s;
+                    app.state.lock().unwrap_or_else(|e| e.into_inner()).merge_dest_path = s;
                 }
                 Ok(())
             });
@@ -904,7 +921,7 @@ impl Win32App {
             self.merge_pg.btn_merge_wb.on().bn_clicked(move || {
                 app.sync_controls_to_state();
                 let report = {
-                    let mut st = app.state.lock().unwrap();
+                    let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.execute_merge_to_workbench();
                     to_crlf(&format!(
                         "{}\n\n{}",
@@ -921,7 +938,7 @@ impl Win32App {
             let app = self.clone();
             self.merge_pg.btn_merge_file.on().bn_clicked(move || {
                 app.sync_controls_to_state();
-                let mut st = app.state.lock().unwrap();
+                let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.execute_merge_to_file();
                 let report = to_crlf(&format!(
                     "{}\n\n{}",
@@ -953,7 +970,7 @@ impl Win32App {
                 let _ = app.forensics_pg.exc_folder_edit.set_text("*Trash*;*Spam*");
                 app.forensics_pg.chk_deleted.set_check(false);
                 {
-                    let mut st = app.state.lock().unwrap();
+                    let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.filter_since.clear();
                     st.filter_until.clear();
                     st.filter_include_folder.clear();
@@ -976,7 +993,7 @@ impl Win32App {
                 ) {
                     let s = p.to_string_lossy().to_string();
                     let _ = app.forensics_pg.manifest_edit.set_text(&s);
-                    app.state.lock().unwrap().manifest_csv_path = s;
+                    app.state.lock().unwrap_or_else(|e| e.into_inner()).manifest_csv_path = s;
                 }
                 Ok(())
             });
@@ -986,7 +1003,7 @@ impl Win32App {
             self.forensics_pg.btn_stamp.on().bn_clicked(move || {
                 app.sync_controls_to_state();
                 let txt = {
-                    let mut st = app.state.lock().unwrap();
+                    let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.execute_forensics_stamping();
                     to_crlf(st.forensics_result.as_deref().unwrap_or(""))
                 };
@@ -998,7 +1015,12 @@ impl Win32App {
         {
             let app = self.clone();
             self.forensics_pg.btn_dry_run.on().bn_clicked(move || {
-                let txt = to_crlf(&app.state.lock().unwrap().compute_dry_run_summary());
+                let txt = to_crlf(
+                    &app.state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .compute_dry_run_summary(),
+                );
                 let _ = app.forensics_pg.result_edit.set_text(&txt);
                 Ok(())
             });
@@ -1016,7 +1038,7 @@ impl Win32App {
                 ) {
                     let s = p.to_string_lossy().to_string();
                     let _ = app.val_pg.path_edit.set_text(&s);
-                    app.state.lock().unwrap().validate_pst_path = s;
+                    app.state.lock().unwrap_or_else(|e| e.into_inner()).validate_pst_path = s;
                 }
                 Ok(())
             });
@@ -1025,7 +1047,7 @@ impl Win32App {
             let app = self.clone();
             self.val_pg.btn_validate.on().bn_clicked(move || {
                 app.sync_controls_to_state();
-                let mut st = app.state.lock().unwrap();
+                let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.execute_validate_pst();
                 let rep = to_crlf(st.validation_report.as_deref().unwrap_or(""));
                 drop(st);
@@ -1052,7 +1074,7 @@ impl Win32App {
                 ) {
                     let s = p.to_string_lossy().to_string();
                     let _ = app.outlook_pg.source_edit.set_text(&s);
-                    app.state.lock().unwrap().outlook_source_path = s;
+                    app.state.lock().unwrap_or_else(|e| e.into_inner()).outlook_source_path = s;
                 }
                 Ok(())
             });
@@ -1062,7 +1084,11 @@ impl Win32App {
             self.outlook_pg.btn_scan.on().bn_clicked(move || {
                 let tool_idx = app.outlook_pg.tool_combo.items().selected_index().unwrap_or(0) as usize;
                 let src = app.outlook_pg.source_edit.text().unwrap_or_default();
-                let res = app.state.lock().unwrap().load_outlook_tool(tool_idx, &src);
+                let res = app
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .load_outlook_tool(tool_idx, &src);
                 match res {
                     Ok(_) => app.refresh_outlook_grid(true),
                     Err(err) => {
@@ -1076,7 +1102,11 @@ impl Win32App {
             let app = self.clone();
             self.outlook_pg.filter_edit.on().en_change(move || {
                 let txt = app.outlook_pg.filter_edit.text().unwrap_or_default();
-                app.state.lock().unwrap().outlook_grid.set_filter(txt);
+                app.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .outlook_grid
+                    .set_filter(txt);
                 app.refresh_outlook_grid(false);
                 Ok(())
             });
@@ -1086,7 +1116,7 @@ impl Win32App {
             self.outlook_pg.list.on().lvn_item_changed(move |p| {
                 if p.uNewState.has(co::LVIS::SELECTED) && p.iItem >= 0 {
                     let detail = {
-                        let mut st = app.state.lock().unwrap();
+                        let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.outlook_grid.selected_row = Some(p.iItem as usize);
                         st.outlook_grid.format_inspector_crlf()
                     };
@@ -1099,7 +1129,11 @@ impl Win32App {
             let app = self.clone();
             self.outlook_pg.list.on().lvn_column_click(move |p| {
                 if p.iSubItem >= 0 {
-                    app.state.lock().unwrap().outlook_grid.toggle_sort(p.iSubItem as usize);
+                    app.state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .outlook_grid
+                        .toggle_sort(p.iSubItem as usize);
                     app.refresh_outlook_grid(false);
                 }
                 Ok(())
@@ -1121,7 +1155,11 @@ impl Win32App {
                 ) {
                     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("csv");
                     let fmt = guap_export::ExportFormat::parse(ext).unwrap_or(guap_export::ExportFormat::Csv);
-                    let res = app.state.lock().unwrap().export_outlook_grid(&p, fmt);
+                    let res = app
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .export_outlook_grid(&p, fmt);
                     match res {
                         Ok(msg) => {
                             let _ = app
@@ -1141,7 +1179,7 @@ impl Win32App {
             let app = self.clone();
             self.outlook_pg.btn_mutate.on().bn_clicked(move || {
                 let (tool_idx, src, selected_prog_id, selected_enabled) = {
-                    let st = app.state.lock().unwrap();
+                    let st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                     let prog_id = if st.outlook_tool_idx == 4 {
                         st.outlook_grid
                             .selected_row
@@ -1174,7 +1212,11 @@ impl Win32App {
                         let removed = arc.dedup();
                         match arc.save_atomic(p, true) {
                             Ok(()) => {
-                                let _ = app.state.lock().unwrap().load_outlook_tool(0, &src);
+                                let _ = app
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .load_outlook_tool(0, &src);
                                 app.refresh_outlook_grid(true);
                                 let _ = app.wnd.hwnd().MessageBox(
                                     &format!("Deduplicated {removed} duplicate NK2 entry(ies) and saved atomically."),
@@ -1209,7 +1251,11 @@ impl Win32App {
                         false,
                     ) {
                         Ok((reg_path, old_v, new_v)) => {
-                            let _ = app.state.lock().unwrap().load_outlook_tool(4, &src);
+                            let _ = app
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .load_outlook_tool(4, &src);
                             app.refresh_outlook_grid(true);
                             let _ = app.wnd.hwnd().MessageBox(
                                 &format!("Updated {reg_path}: LoadBehavior {old_v} -> {new_v}"),
@@ -1249,7 +1295,7 @@ impl Win32App {
         wire_menu(
             IDM_LOAD_SAMPLE,
             Box::new(|app| {
-                app.state.lock().unwrap().load_sample_data();
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).load_sample_data();
                 app.refresh_all_views();
             }),
         );
@@ -1257,7 +1303,7 @@ impl Win32App {
             IDM_EXPORT_ALL,
             Box::new(|app| {
                 app.export_pg.scope_combo.items().select(Some(0));
-                app.state.lock().unwrap().export_scope = ExportScope::All;
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).export_scope = ExportScope::All;
                 app.select_tab_index(1);
             }),
         );
@@ -1265,7 +1311,7 @@ impl Win32App {
             IDM_EXPORT_FILTERED,
             Box::new(|app| {
                 app.export_pg.scope_combo.items().select(Some(1));
-                app.state.lock().unwrap().export_scope = ExportScope::Filtered;
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).export_scope = ExportScope::Filtered;
                 app.select_tab_index(1);
             }),
         );
@@ -1273,7 +1319,7 @@ impl Win32App {
             IDM_EXPORT_SELECTED,
             Box::new(|app| {
                 app.export_pg.scope_combo.items().select(Some(2));
-                app.state.lock().unwrap().export_scope = ExportScope::Selected;
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).export_scope = ExportScope::Selected;
                 app.select_tab_index(1);
             }),
         );
@@ -1286,7 +1332,7 @@ impl Win32App {
         wire_menu(
             IDM_TOGGLE_ROW_SEL,
             Box::new(|app| {
-                let mut st = app.state.lock().unwrap();
+                let mut st = app.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(id) = st.selected_message_id.clone()
                     && !st.selected_message_ids.remove(&id)
                 {
@@ -1299,21 +1345,27 @@ impl Win32App {
         wire_menu(
             IDM_SELECT_ALL,
             Box::new(|app| {
-                app.state.lock().unwrap().select_all_filtered();
+                app.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .select_all_filtered();
                 app.refresh_message_list();
             }),
         );
         wire_menu(
             IDM_INVERT_SEL,
             Box::new(|app| {
-                app.state.lock().unwrap().invert_selection_filtered();
+                app.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invert_selection_filtered();
                 app.refresh_message_list();
             }),
         );
         wire_menu(
             IDM_CLEAR_SEL,
             Box::new(|app| {
-                app.state.lock().unwrap().clear_selection();
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).clear_selection();
                 app.refresh_message_list();
             }),
         );
@@ -1326,7 +1378,7 @@ impl Win32App {
             wire_menu(
                 cmd_id,
                 Box::new(move |app| {
-                    app.state.lock().unwrap().preview_tab = ptab;
+                    app.state.lock().unwrap_or_else(|e| e.into_inner()).preview_tab = ptab;
                     app.refresh_preview();
                 }),
             );
@@ -1334,7 +1386,10 @@ impl Win32App {
         wire_menu(
             IDM_REFRESH,
             Box::new(|app| {
-                app.state.lock().unwrap().rebuild_folders_from_messages();
+                app.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .rebuild_folders_from_messages();
                 app.refresh_all_views();
             }),
         );
@@ -1342,7 +1397,7 @@ impl Win32App {
             IDM_CLEAR_SEARCH,
             Box::new(|app| {
                 let _ = app.wb_pg.search_edit.set_text("");
-                app.state.lock().unwrap().search_query.clear();
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).search_query.clear();
                 app.refresh_message_list();
             }),
         );
@@ -1355,7 +1410,7 @@ impl Win32App {
         wire_menu(
             IDM_CLEAR_DATA,
             Box::new(|app| {
-                app.state.lock().unwrap().clear_data();
+                app.state.lock().unwrap_or_else(|e| e.into_inner()).clear_data();
                 app.refresh_all_views();
             }),
         );
