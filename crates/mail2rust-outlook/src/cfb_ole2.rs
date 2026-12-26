@@ -163,11 +163,11 @@ impl CfbContainer {
             ));
         }
 
-        // 4. Read MiniStream & MiniFAT
+        // 4. Read MiniStream & MiniFAT (propagate corruption errors instead of silently losing <4 KiB streams)
         let mini_stream = if entries[0].start_sect != ENDOFCHAIN && entries[0].size > 0 {
             let mini_len = usize::try_from(entries[0].size)
                 .map_err(|_| OutlookError::CorruptStructure("CFB Root Entry size overflow".to_string()))?;
-            read_fat_chain(raw, &fat, entries[0].start_sect, sector_size, Some(mini_len)).unwrap_or_default()
+            read_fat_chain(raw, &fat, entries[0].start_sect, sector_size, Some(mini_len))?
         } else {
             Vec::new()
         };
@@ -178,10 +178,9 @@ impl CfbContainer {
                 .min(max_sectors)
                 .checked_mul(sector_size)
                 .ok_or_else(|| OutlookError::CorruptStructure("CFB MiniFAT size overflow".to_string()))?;
-            if let Ok(mf_bytes) = read_fat_chain(raw, &fat, minifat_start_sect, sector_size, Some(minifat_limit)) {
-                for chunk in mf_bytes.as_chunks::<4>().0 {
-                    minifat.push(u32::from_le_bytes(*chunk));
-                }
+            let mf_bytes = read_fat_chain(raw, &fat, minifat_start_sect, sector_size, Some(minifat_limit))?;
+            for chunk in mf_bytes.as_chunks::<4>().0 {
+                minifat.push(u32::from_le_bytes(*chunk));
             }
         }
 

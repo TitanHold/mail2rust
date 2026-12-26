@@ -11,11 +11,15 @@ impl MaildirReader {
         let mut messages = Vec::new();
         info!(path = ?root_dir, "Scanning Maildir directory structure");
 
-        for entry in WalkDir::new(root_dir).into_iter().filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if !path.is_file() {
+        for entry in WalkDir::new(root_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
                 continue;
             }
+            let path = entry.path();
 
             let parent = match path.parent() {
                 Some(p) => p,
@@ -48,7 +52,19 @@ impl MaildirReader {
             let is_new = parent_name == "new";
             let flags = Self::parse_maildir_flags(file_name, is_new);
 
-            let raw_bytes = match std::fs::read(path) {
+            const MAX_MAILDIR_MSG_BYTES: u64 = 128 * 1024 * 1024;
+            let raw_bytes = match std::fs::File::open(path).and_then(|f| {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                f.take(MAX_MAILDIR_MSG_BYTES + 1).read_to_end(&mut buf)?;
+                if (buf.len() as u64) > MAX_MAILDIR_MSG_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Maildir message exceeds 128 MiB limit",
+                    ));
+                }
+                Ok(buf)
+            }) {
                 Ok(b) => b,
                 Err(e) => {
                     debug!(path = ?path, error = %e, "Skipping unreadable Maildir file");

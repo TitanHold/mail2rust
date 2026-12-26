@@ -160,7 +160,21 @@ where
                     let n = MboxReader::read_streaming(file, folder, &mut on_message)?;
                     total_count += n;
                 } else {
-                    let bytes = std::fs::read(source)?;
+                    const MAX_SINGLE_MESSAGE_BYTES: u64 = 128 * 1024 * 1024;
+                    let file = File::open(source)?;
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(
+                        &mut std::io::Read::take(file, MAX_SINGLE_MESSAGE_BYTES + 1),
+                        &mut bytes,
+                    )?;
+                    if (bytes.len() as u64) > MAX_SINGLE_MESSAGE_BYTES {
+                        return Err(format!(
+                            "Input file '{}' exceeds maximum single-file ingest limit ({} MiB)",
+                            source.display(),
+                            MAX_SINGLE_MESSAGE_BYTES / (1024 * 1024)
+                        )
+                        .into());
+                    }
                     if ext == "emlx" {
                         on_message(EmlxReader::parse(&bytes, vec!["Import".to_string()])?)?;
                         total_count += 1;
@@ -183,11 +197,15 @@ where
                     }
                 }
             } else if source.is_dir() {
-                for entry in WalkDir::new(source).into_iter().filter_map(|e| e.ok()) {
-                    let path = entry.path();
-                    if !path.is_file() {
+                for entry in WalkDir::new(source)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                {
+                    if !entry.file_type().is_file() {
                         continue;
                     }
+                    let path = entry.path();
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                     if ext == "msf" || ext == "dat" || ext == "json" || ext == "ini" {
                         continue;

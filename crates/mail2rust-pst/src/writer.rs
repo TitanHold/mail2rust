@@ -141,25 +141,74 @@ impl<W: Write + Seek> PstWriter<W> {
         self.write_padded_ndb_block(bid, &data)
     }
 
-    /// Writes `data` as a single block if <= 8192 bytes, or as an MS-PST `XBLOCK` (`0x01/0x01`) tree if larger.
+    /// Writes `data` as a single block if <= 8192 bytes, or as an MS-PST `XBLOCK` (`0x01/0x01`) /
+    /// `XXBLOCK` (`0x01/0x02`) tree respecting the 8,192-byte NDB block limit (`<= 1,023` BIDs per block).
     pub fn write_stream_or_block(&mut self, data: Vec<u8>) -> io::Result<u64> {
-        if data.len() <= 8192 {
+        const MAX_BLOCK_PAYLOAD: usize = 8192;
+        const MAX_XBLOCK_BIDS: usize = (MAX_BLOCK_PAYLOAD - 8) / 8; // 1,023
+        if data.len() <= MAX_BLOCK_PAYLOAD {
             return self.write_block(data);
         }
-        let total_len = data.len() as u32;
-        let mut child_bids = Vec::new();
-        for chunk in data.chunks(8192) {
-            child_bids.push(self.write_block(chunk.to_vec())?);
+        let total_len = u32::try_from(data.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "MS-PST data stream exceeds u32::MAX bytes"))?;
+        let mut leaf_bids = Vec::with_capacity(data.len().div_ceil(MAX_BLOCK_PAYLOAD));
+        let mut leaf_lens = Vec::with_capacity(data.len().div_ceil(MAX_BLOCK_PAYLOAD));
+        for chunk in data.chunks(MAX_BLOCK_PAYLOAD) {
+            leaf_bids.push(self.write_block(chunk.to_vec())?);
+            leaf_lens.push(chunk.len());
         }
-        let mut xblock = Vec::with_capacity(8 + child_bids.len() * 8);
-        xblock.push(0x01); // bType = XBLOCK
-        xblock.push(0x01); // cLevel = 1
-        xblock.extend_from_slice(&(child_bids.len() as u16).to_le_bytes());
-        xblock.extend_from_slice(&total_len.to_le_bytes());
-        for bid in child_bids {
-            xblock.extend_from_slice(&bid.to_le_bytes());
+        if leaf_bids.len() <= MAX_XBLOCK_BIDS {
+            let count = u16::try_from(leaf_bids.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "XBLOCK entry count overflow"))?;
+            let mut xblock = Vec::with_capacity(8 + leaf_bids.len() * 8);
+            xblock.push(0x01); // bType = XBLOCK
+            xblock.push(0x01); // cLevel = 1
+            xblock.extend_from_slice(&count.to_le_bytes());
+            xblock.extend_from_slice(&total_len.to_le_bytes());
+            for bid in leaf_bids {
+                xblock.extend_from_slice(&bid.to_le_bytes());
+            }
+            return self.write_internal_block(xblock);
         }
-        self.write_internal_block(xblock)
+        // Two-level XXBLOCK tree (cLevel = 2)
+        let mut xblock_bids = Vec::new();
+        let mut start = 0usize;
+        while start < leaf_bids.len() {
+            let end = (start + MAX_XBLOCK_BIDS).min(leaf_bids.len());
+            let sub_bids = &leaf_bids[start..end];
+            let sub_total: usize = leaf_lens[start..end].iter().sum();
+            let sub_total_u32 = u32::try_from(sub_total)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "XBLOCK byte length overflow"))?;
+            let sub_count = u16::try_from(sub_bids.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "XBLOCK entry count overflow"))?;
+            let mut xblock = Vec::with_capacity(8 + sub_bids.len() * 8);
+            xblock.push(0x01); // bType = XBLOCK
+            xblock.push(0x01); // cLevel = 1
+            xblock.extend_from_slice(&sub_count.to_le_bytes());
+            xblock.extend_from_slice(&sub_total_u32.to_le_bytes());
+            for bid in sub_bids {
+                xblock.extend_from_slice(&bid.to_le_bytes());
+            }
+            xblock_bids.push(self.write_internal_block(xblock)?);
+            start = end;
+        }
+        if xblock_bids.len() > MAX_XBLOCK_BIDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MS-PST stream exceeds maximum two-level XXBLOCK capacity",
+            ));
+        }
+        let xx_count = u16::try_from(xblock_bids.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "XXBLOCK entry count overflow"))?;
+        let mut xxblock = Vec::with_capacity(8 + xblock_bids.len() * 8);
+        xxblock.push(0x01); // bType = XXBLOCK
+        xxblock.push(0x02); // cLevel = 2
+        xxblock.extend_from_slice(&xx_count.to_le_bytes());
+        xxblock.extend_from_slice(&total_len.to_le_bytes());
+        for bid in xblock_bids {
+            xxblock.extend_from_slice(&bid.to_le_bytes());
+        }
+        self.write_internal_block(xxblock)
     }
 
     fn add_folder_with_parent_nid(&mut self, name: &str, parent_nid: u32) -> io::Result<u32> {
@@ -422,18 +471,61 @@ impl<W: Write + Seek> PstWriter<W> {
         let bid_sub = if subnodes.is_empty() {
             0
         } else {
+            const MAX_SLBLOCK_ENTRIES: usize = (8192 - 8) / 24; // 340
+            const MAX_SIBLOCK_ENTRIES: usize = (8192 - 8) / 16; // 511
             subnodes.sort_by_key(|s| s.0);
-            let mut slblock = Vec::with_capacity(8 + subnodes.len() * 24);
-            slblock.push(0x02); // bType = SLBLOCK
-            slblock.push(0x00); // cLevel = 0
-            slblock.extend_from_slice(&(subnodes.len() as u16).to_le_bytes());
-            slblock.extend_from_slice(&0u32.to_le_bytes());
-            for (snid, sbid, ssub) in subnodes {
-                slblock.extend_from_slice(&(snid as u64).to_le_bytes());
-                slblock.extend_from_slice(&sbid.to_le_bytes());
-                slblock.extend_from_slice(&ssub.to_le_bytes());
+            if subnodes.len() <= MAX_SLBLOCK_ENTRIES {
+                let count = u16::try_from(subnodes.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SLBLOCK entry count overflow"))?;
+                let mut slblock = Vec::with_capacity(8 + subnodes.len() * 24);
+                slblock.push(0x02); // bType = SLBLOCK
+                slblock.push(0x00); // cLevel = 0
+                slblock.extend_from_slice(&count.to_le_bytes());
+                slblock.extend_from_slice(&0u32.to_le_bytes());
+                for (snid, sbid, ssub) in subnodes {
+                    slblock.extend_from_slice(&(snid as u64).to_le_bytes());
+                    slblock.extend_from_slice(&sbid.to_le_bytes());
+                    slblock.extend_from_slice(&ssub.to_le_bytes());
+                }
+                self.write_internal_block(slblock)?
+            } else {
+                let mut sientries: Vec<(u64, u64)> = Vec::new();
+                for chunk in subnodes.chunks(MAX_SLBLOCK_ENTRIES) {
+                    let count = u16::try_from(chunk.len())
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SLBLOCK entry count overflow"))?;
+                    let first_nid = chunk[0].0 as u64;
+                    let mut slblock = Vec::with_capacity(8 + chunk.len() * 24);
+                    slblock.push(0x02); // bType = SLBLOCK
+                    slblock.push(0x00); // cLevel = 0
+                    slblock.extend_from_slice(&count.to_le_bytes());
+                    slblock.extend_from_slice(&0u32.to_le_bytes());
+                    for &(snid, sbid, ssub) in chunk {
+                        slblock.extend_from_slice(&(snid as u64).to_le_bytes());
+                        slblock.extend_from_slice(&sbid.to_le_bytes());
+                        slblock.extend_from_slice(&ssub.to_le_bytes());
+                    }
+                    let sl_bid = self.write_internal_block(slblock)?;
+                    sientries.push((first_nid, sl_bid));
+                }
+                if sientries.len() > MAX_SIBLOCK_ENTRIES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "MS-PST subnode list exceeds maximum SIBLOCK capacity",
+                    ));
+                }
+                let si_count = u16::try_from(sientries.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SIBLOCK entry count overflow"))?;
+                let mut siblock = Vec::with_capacity(8 + sientries.len() * 16);
+                siblock.push(0x02); // bType = SIBLOCK
+                siblock.push(0x01); // cLevel = 1
+                siblock.extend_from_slice(&si_count.to_le_bytes());
+                siblock.extend_from_slice(&0u32.to_le_bytes());
+                for (nid_key, sl_bid) in sientries {
+                    siblock.extend_from_slice(&nid_key.to_le_bytes());
+                    siblock.extend_from_slice(&sl_bid.to_le_bytes());
+                }
+                self.write_internal_block(siblock)?
             }
-            self.write_internal_block(slblock)?
         };
 
         self.nbt_entries.push((nid, bid, bid_sub, folder_nid));

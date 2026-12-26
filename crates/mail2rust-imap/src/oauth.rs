@@ -297,28 +297,99 @@ impl fmt::Debug for OAuthTokenResponse {
 }
 
 impl OAuthTokenResponse {
-    /// Saves the token data to a secure local JSON file (`0600` permissions on Unix).
+    /// Saves the token data atomically without following symlinks (`0600` permissions on Unix).
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(self)?;
         let path = path.as_ref();
-        #[cfg(unix)]
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_file()
         {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to overwrite symlink or non-regular token file '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to overwrite reparse-point token file '{}'", path.display()),
+                ));
+            }
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("oauth.json");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".{fname}.{}.{nanos}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    any(target_arch = "aarch64", target_arch = "arm")
+                ))]
+                opts.custom_flags(0x8000);
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    not(any(target_arch = "aarch64", target_arch = "arm"))
+                ))]
+                opts.custom_flags(0x20000);
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly"
+                ))]
+                opts.custom_flags(0x0100);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
             Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
-        #[cfg(not(unix))]
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
         {
-            std::fs::write(path, json)
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite symlink token file '{}'", path.display()),
+            ));
         }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Loads token data from a previously saved JSON file.
