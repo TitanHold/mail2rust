@@ -2474,7 +2474,7 @@ fn handle_jsonrpc_request_with_registry_and_roots(
                     "method": "guap/rollback",
                     "params": Value::Object(verified_params)
                 });
-                let reg = build_outlook_registry(policy);
+                let reg = build_outlook_registry(policy).with_protected_roots(protected_roots.to_vec());
                 reg.register_issued_snapshot(stored_snapshot);
                 reg.handle_jsonrpc_request(&verified_req)
             }

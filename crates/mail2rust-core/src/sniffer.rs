@@ -198,12 +198,14 @@ impl FormatSniffer {
             }
         }
 
-        // Check for EMLX: starts with ascii digits followed by newline
+        // Check for EMLX: starts with one or more ascii digits followed by newline
         if let Some(pos) = bytes.iter().take(10).position(|&b| b == b'\n')
             && let Ok(s) = std::str::from_utf8(&bytes[..pos])
-            && s.trim().chars().all(|c| c.is_ascii_digit())
         {
-            return MailboxFormat::Emlx;
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return MailboxFormat::Emlx;
+            }
         }
 
         Self::from_extension(ext_hint)
@@ -256,5 +258,18 @@ mod tests {
         assert_eq!(FormatSniffer::sniff_path(&msf_file), MailboxFormat::Unknown);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_leading_blank_line_not_sniffed_as_emlx() {
+        assert_ne!(
+            FormatSniffer::sniff_bytes(b"\nSubject: Hello\n\nBody", ""),
+            MailboxFormat::Emlx
+        );
+        assert_ne!(FormatSniffer::sniff_bytes(b"   \nHello", ""), MailboxFormat::Emlx);
+        assert_eq!(
+            FormatSniffer::sniff_bytes(b"123\nFrom: a@b.com\n\nHi", ""),
+            MailboxFormat::Emlx
+        );
     }
 }

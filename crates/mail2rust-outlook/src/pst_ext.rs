@@ -12,7 +12,7 @@ use mail2rust_pst::{
     PstWriter, ltp::PropertyContextEntry,
 };
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -58,11 +58,15 @@ pub fn load_messages_from_source(source: &Path) -> OutlookResult<Vec<EmailMessag
     }
 
     let mut all = Vec::new();
-    for entry in WalkDir::new(source).into_iter().filter_map(|e| e.ok()) {
-        let p = entry.path();
-        if !p.is_file() {
+    for entry in WalkDir::new(source)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
             continue;
         }
+        let p = entry.path();
         let ext = p
             .extension()
             .and_then(|e| e.to_str())
@@ -86,7 +90,7 @@ fn load_messages_from_file(path: &Path) -> OutlookResult<Vec<EmailMessage>> {
             PstReader::read_path(path).map_err(|e| OutlookError::ParseError(format!("{}: {e}", path.display())))
         }
         MailboxFormat::Msg => {
-            let bytes = fs::read(path)?;
+            let bytes = mail2rust_core::read_file_bounded(path, mail2rust_core::MAX_SINGLE_MESSAGE_BYTES)?;
             if let Ok(doc) = MsgDocument::parse_bytes(&bytes) {
                 return Ok(vec![doc.to_email_message(vec!["MSG".to_string()])]);
             }

@@ -62,6 +62,36 @@ fn is_decompression_limit_error(err: &(dyn std::error::Error + 'static)) -> bool
     msg.contains("exceeds maximum decompressed") || msg.contains("exceeds maximum cumulative decompressed")
 }
 
+/// Sanitizes an archive entry path into safe folder components (strips traversal, backslashes, drive prefixes, and control chars).
+fn sanitize_archive_folder_parts(entry_name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for raw in entry_name.split(['/', '\\']) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            continue;
+        }
+        // Skip Windows drive prefixes like "C:"
+        if trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+            continue;
+        }
+        let cleaned: String = trimmed
+            .chars()
+            .map(|c| {
+                if matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let cleaned = cleaned.trim().trim_matches('.');
+        if !cleaned.is_empty() && cleaned != "." && cleaned != ".." {
+            parts.push(cleaned.to_string());
+        }
+    }
+    parts
+}
+
 impl ArchiveReader {
     /// Read emails directly from a ZIP archive (e.g. Google Takeout .zip, or compressed mailbox trees)
     pub fn read_zip<R: Read + Seek>(reader: R) -> Result<Vec<EmailMessage>, Box<dyn std::error::Error>> {
@@ -88,12 +118,8 @@ impl ArchiveReader {
             let entry_name = file.name()?.into_owned();
             let lower_name = entry_name.to_lowercase();
 
-            // Extract folder path from ZIP path
-            let folder_parts: Vec<String> = entry_name
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
+            // Extract sanitized folder path from ZIP path (blocks zip-slip / traversal segments)
+            let folder_parts = sanitize_archive_folder_parts(&entry_name);
             let folder_hierarchy = if folder_parts.len() > 1 {
                 folder_parts[..folder_parts.len() - 1].to_vec()
             } else {
@@ -204,12 +230,13 @@ impl ArchiveReader {
             .into());
         }
 
-        let folder = vec![
-            original_name
-                .trim_end_matches(".gz")
-                .trim_end_matches(".mbox")
-                .to_string(),
-        ];
+        let safe_parts = sanitize_archive_folder_parts(original_name);
+        let folder_name = safe_parts
+            .last()
+            .map(|s| s.trim_end_matches(".gz").trim_end_matches(".mbox"))
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or("Archive");
+        let folder = vec![folder_name.to_string()];
         if original_name.to_lowercase().ends_with(".mbox.gz")
             || decompressed.starts_with(b"From ")
             || original_name.to_lowercase().ends_with(".mbox")
@@ -307,5 +334,25 @@ mod tests {
             err.to_string().contains("exceeds maximum decompressed entry size"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_archive_sanitizes_traversal_folder_segments() {
+        let eml = b"From: a@example.com\r\nSubject: Traversal\r\n\r\nSafe body";
+        let archive = build_zip(&[
+            ("../../etc/evil\\sub/msg.eml", eml),
+            ("C:/Windows/System32/msg2.eml", eml),
+        ]);
+        let msgs = ArchiveReader::read_zip(Cursor::new(archive)).expect("read_zip");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].folder_path, vec!["etc", "evil", "sub"]);
+        assert_eq!(msgs[1].folder_path, vec!["Windows", "System32"]);
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(eml).unwrap();
+        let gz_bytes = encoder.finish().unwrap();
+        let gz_msgs = ArchiveReader::read_gz(Cursor::new(gz_bytes), "../../tmp/archive.mbox.gz").expect("read_gz");
+        assert_eq!(gz_msgs.len(), 1);
+        assert_eq!(gz_msgs[0].folder_path, vec!["archive"]);
     }
 }

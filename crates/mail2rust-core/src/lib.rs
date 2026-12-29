@@ -28,9 +28,31 @@ pub use rfc2047::{decode_rfc2047, sanitize_filename};
 pub use sniffer::{FormatSniffer, MailboxFormat};
 
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use tracing::info;
 use walkdir::WalkDir;
+
+/// Maximum bytes read into memory for a single standalone message or metadata file (128 MiB).
+pub const MAX_SINGLE_MESSAGE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Reads a file into memory enforcing a strict byte upper bound to prevent OOM on hostile/oversized inputs.
+pub fn read_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Input file '{}' exceeds maximum in-memory limit ({} bytes)",
+                path.display(),
+                max_bytes
+            ),
+        ));
+    }
+    Ok(bytes)
+}
 
 /// Universally ingests messages from any file, folder, archive, or mailbox format
 pub fn ingest_path(source: &Path) -> Result<Vec<EmailMessage>, Box<dyn std::error::Error>> {
@@ -48,7 +70,7 @@ pub fn ingest_path_streaming<F>(source: &Path, mut on_message: F) -> Result<usiz
 where
     F: FnMut(EmailMessage) -> Result<(), Box<dyn std::error::Error>>,
 {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
 
     let format = FormatSniffer::sniff_path(source);
     info!(source = ?source, format = format.name(), "Streaming mailbox source ingestion");
@@ -121,14 +143,14 @@ where
             }
         }
         MailboxFormat::Vcard => {
-            let bytes = std::fs::read(source)?;
+            let bytes = read_file_bounded(source, MAX_SINGLE_MESSAGE_BYTES)?;
             for msg in VcardReader::parse(&bytes, vec!["Contacts".to_string()])? {
                 on_message(msg)?;
                 total_count += 1;
             }
         }
         MailboxFormat::Icalendar => {
-            let bytes = std::fs::read(source)?;
+            let bytes = read_file_bounded(source, MAX_SINGLE_MESSAGE_BYTES)?;
             for msg in IcalReader::parse(&bytes, vec!["Calendar".to_string()])? {
                 on_message(msg)?;
                 total_count += 1;
@@ -160,21 +182,7 @@ where
                     let n = MboxReader::read_streaming(file, folder, &mut on_message)?;
                     total_count += n;
                 } else {
-                    const MAX_SINGLE_MESSAGE_BYTES: u64 = 128 * 1024 * 1024;
-                    let file = File::open(source)?;
-                    let mut bytes = Vec::new();
-                    std::io::Read::read_to_end(
-                        &mut std::io::Read::take(file, MAX_SINGLE_MESSAGE_BYTES + 1),
-                        &mut bytes,
-                    )?;
-                    if (bytes.len() as u64) > MAX_SINGLE_MESSAGE_BYTES {
-                        return Err(format!(
-                            "Input file '{}' exceeds maximum single-file ingest limit ({} MiB)",
-                            source.display(),
-                            MAX_SINGLE_MESSAGE_BYTES / (1024 * 1024)
-                        )
-                        .into());
-                    }
+                    let bytes = read_file_bounded(source, MAX_SINGLE_MESSAGE_BYTES)?;
                     if ext == "emlx" {
                         on_message(EmlxReader::parse(&bytes, vec!["Import".to_string()])?)?;
                         total_count += 1;
@@ -249,7 +257,7 @@ where
                         }
                     }
 
-                    if let Ok(bytes) = std::fs::read(path) {
+                    if let Ok(bytes) = read_file_bounded(path, MAX_SINGLE_MESSAGE_BYTES) {
                         if ext == "emlx" {
                             if let Ok(m) = EmlxReader::parse(&bytes, folder) {
                                 on_message(m)?;
@@ -403,5 +411,15 @@ Received: from mail.example.com; Thu, 15 Aug 2024 16:45:00 +0000 (UTC)\r\n\
 Fallback date test";
         let msg = EmlReader::parse(raw, vec!["Inbox".to_string()]).expect("Parse should succeed");
         assert_eq!(msg.date.format("%Y-%m-%d").to_string(), "2024-08-15");
+    }
+
+    #[test]
+    fn test_read_file_bounded_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.eml");
+        std::fs::write(&path, vec![b'A'; 128]).unwrap();
+        assert_eq!(read_file_bounded(&path, 128).unwrap().len(), 128);
+        let err = read_file_bounded(&path, 64).expect_err("must reject file exceeding limit");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

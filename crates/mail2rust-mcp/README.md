@@ -50,7 +50,7 @@ On Windows (`%APPDATA%\Claude\claude_desktop_config.json`):
 }
 ```
 
-On macOS / Linux (`~/Library/Application Support/Claude/claude_desktop_config.json` or `~/.config/Claude/claude_desktop_config.json`):
+On Linux (`~/.config/Claude/claude_desktop_config.json`):
 ```json
 {
   "mcpServers": {

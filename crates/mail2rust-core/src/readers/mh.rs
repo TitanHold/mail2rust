@@ -44,15 +44,20 @@ impl MhReader {
         // Parse .mh_sequences if present
         let sequences = Self::parse_sequences(root_dir);
 
-        for entry in WalkDir::new(root_dir).max_depth(2).into_iter().filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if !path.is_file() {
+        for entry in WalkDir::new(root_dir)
+            .follow_links(false)
+            .max_depth(2)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
                 continue;
             }
+            let path = entry.path();
 
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if let Ok(msg_num) = file_name.parse::<u32>()
-                && let Ok(bytes) = std::fs::read(path)
+                && let Ok(bytes) = crate::read_file_bounded(path, crate::MAX_SINGLE_MESSAGE_BYTES)
             {
                 let folder_path = vec!["MH_Mailbox".to_string()];
                 if let Ok(mut msg) = EmlReader::parse(&bytes, folder_path) {

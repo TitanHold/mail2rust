@@ -9,8 +9,8 @@ Following the GUAP `*2rust` architecture blueprint, **`mail2rust`** pairs **`win
 | Criterion | `mail2rust-win32` (`WinSafe 0.0.29`) | `mail2rust-iced` (`Iced 0.14`) | Electron / WebView2 / Python Tkinter GUIs |
 | :--- | :--- | :--- | :--- |
 | **Runtime Dependencies** | **Zero** — links directly against OS `user32.dll` / `comctl32.dll` | **Zero** — self-contained static binary | 150–300+ MiB Chromium/Node.js or Python interpreter + Tcl/Tk |
-| **GPU / Hardware Acceleration** | **Zero** — pure Win32 GDI & Common Controls v6 | `wgpu` GPU renderer + **`tiny-skia` CPU fallback** | GPU process / WebView2 runtime required |
-| **Windows Server RDP & VM Stability** | **100% immune to headless GPU / DXGI driver issues** | Safe via `ICED_BACKEND=tiny-skia` | Frequent black screens or elevated admin WebView2 failures |
+| **GPU / Hardware Acceleration** | **Zero** — pure Win32 GDI & Common Controls v6 | **Zero** — `tiny-skia` pure-Rust CPU renderer (no `wgpu`) | GPU process / WebView2 runtime required |
+| **Windows Server RDP & VM Stability** | **100% immune to headless GPU / DXGI driver issues** | Safe — compiled with `tiny-skia` CPU renderer (no GPU required) | Frequent black screens or elevated admin WebView2 failures |
 | **Platform Coverage** | Windows (`x86_64` / `aarch64`) | **Windows, Linux** | Multi-OS with heavy memory footprint |
 | **Memory Usage (Idle)** | **~8–14 MiB** | **~25–45 MiB** | 250–600+ MiB |
 | **System File Dialogs** | Native COM `IFileOpenDialog` / `IFileSaveDialog` | `rfd` native OS file/folder pickers | IPC bridge dialogs |
