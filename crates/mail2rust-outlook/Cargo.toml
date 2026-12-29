@@ -12,7 +12,6 @@ description = "Pure-Rust Outlook & Office forensic/admin suite: AutoComplete (.N
 [dependencies]
 mail2rust-core.workspace = true
 mail2rust-pst.workspace = true
-mail2rust-forensics.workspace = true
 guap-table.workspace = true
 guap-export.workspace = true
 guap-mcp.workspace = true

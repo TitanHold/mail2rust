@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `mail2rust`!
 
 ## Code Architecture
 
-The workspace is organized into 12 modular crates:
+The workspace is organized into 13 modular crates:
 - `crates/mail2rust-core`: Core data models, RFC 2047 decoding, deduplication, and format readers (MBOX, Maildir, EMLX, MSG, OLM, MH, MMDF, Babyl).
 - `crates/mail2rust-pst`: Pure-Rust MS-PST writer, reader, and validator (NDB and LTP layers).
 - `crates/mail2rust-eml`: EML layout generator, HTML review index, and filename sanitizer.
@@ -13,6 +13,7 @@ The workspace is organized into 12 modular crates:
 - `crates/mail2rust-forensics`: Bates stamping, cryptographic SHA-256 chain-of-custody, and audit manifests.
 - `crates/mail2rust-sync`: Incremental delta sync and atomic checkpoint persistence.
 - `crates/mail2rust-imap`: Pure-Rust IMAP/TLS & JMAP client, OAuth2, and server-to-server migrator.
+- `crates/mail2rust-outlook`: Pure-Rust Outlook AutoComplete (`.NK2`), attachment inventory/extract/strip, comms stats, contacts, and Office add-in tools.
 - `crates/mail2rust-mcp`: Model Context Protocol (`stdio` JSON-RPC 2.0) server (`mail2rust-mcp`).
 - `crates/mail2rust-cli`: Command-line executable (`mail2rust`).
 - `crates/mail2rust-win32`: Native zero-GPU Win32 desktop studio built on `winsafe 0.0.29` (`mail2rust-win32`).
@@ -28,10 +29,11 @@ The workspace is organized into 12 modular crates:
    cargo check --workspace --all-targets
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
+   cargo deny --locked check advisories bans licenses sources
    ```
 5. Follow Rust formatting standards:
    ```bash
-   cargo fmt --all -- --check
+   cargo fmt --check
    ```
 6. Commit with clear, descriptive commit messages.
 7. Open a Pull Request on GitHub.

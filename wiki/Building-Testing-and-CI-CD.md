@@ -27,10 +27,11 @@ sudo apt-get update && sudo apt-get install -y \
 ## 2. Build & Verification Commands
 
 ```bash
-# Format, lint, test, and build release binaries
-cargo fmt --all -- --check
+# Format, lint, test, audit, and build release binaries
+cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --verbose
+cargo deny --locked check advisories bans licenses sources
 cargo build --workspace --release
 ```
 
