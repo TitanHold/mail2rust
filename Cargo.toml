@@ -23,11 +23,6 @@ rust-version = "1.92"
 authors = ["Mail2Rust Contributors"]
 license = "Apache-2.0"
 repository = "https://github.com/TitanHold/mail2rust"
-homepage = "https://guap.ca/mail2rust/"
-documentation = "https://guap.ca/mail2rust/"
-description = "100% pure-Rust [MS-PST] container engine, universal mailbox migrator, eDiscovery auditor, dual Win32/Iced GUIs, CLI, and MCP server"
-keywords = ["email", "pst", "mbox", "forensics", "mcp"]
-categories = ["command-line-utilities", "email", "gui"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -71,7 +66,6 @@ guap-gui-win32 = { path = "../guap-kit/crates/guap-gui-win32", default-features 
 guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 
 thiserror = "2.0"
-csv = "1.4"
 winreg = "0.56"
 
 [profile.dev.package.clap]

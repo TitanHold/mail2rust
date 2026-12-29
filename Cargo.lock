@@ -1944,21 +1944,17 @@ dependencies = [
 name = "mail2rust-core"
 version = "3.5.0"
 dependencies = [
- "byteorder",
  "chrono",
  "crc32fast",
  "flate2",
  "mail2rust-filter",
  "mail2rust-pst",
  "md-5",
- "regex",
  "serde",
- "serde_json",
  "sha2",
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "walkdir",
  "zip",
 ]
@@ -2088,7 +2084,6 @@ dependencies = [
  "guap-mcp",
  "guap-table",
  "mail2rust-core",
- "mail2rust-forensics",
  "mail2rust-pst",
  "regex",
  "serde",
