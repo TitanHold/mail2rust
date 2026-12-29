@@ -12,6 +12,16 @@ Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a *
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release & Screenshots
+
+- **Initial v1 Alpha Release (`2026.12.20-08e7`)**: [Mail2Rust v1 Alpha (2026.12.20-08e7)](https://github.com/TitanHold/mail2rust/releases/tag/2026.12.20-08e7) *(Windows `x86_64` static CRT + Linux `x86_64`; macOS not currently supported; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
+
+| Native Win32 (`mail2rust-win32.exe`) | Cross-Platform Iced 0.14 (`mail2rust-iced`) |
+| :---: | :---: |
+| ![mail2rust Win32 GUI](https://raw.githubusercontent.com/TitanHold/mail2rust/main/docs/screenshots/mail2rust-win32.png) | ![mail2rust Iced GUI](https://raw.githubusercontent.com/TitanHold/mail2rust/main/docs/screenshots/mail2rust-iced.png) |
+<!-- GUAP-ALPHA-END -->
+
 ---
 
 ## `*2rust` Architecture & Tooling Reference
@@ -42,11 +52,10 @@ Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a *
 ### 2. Modern Protocols & Alternative Pathways
 * **[Alternative Export Pathways](Alternative-Export-Pathways)**: Bypassing IMAP bottlenecks completely via modern APIs (JMAP, Microsoft Graph, Gmail REST), official bulk archives (Google Takeout, Apple Privacy, Yahoo Privacy), and local client caches (`.ost`, `.emlx`).
 * **[JMAP Protocol Specification](JMAP-Protocol-Specification)**: Overview of RFC 8620 (JMAP Core) and RFC 8621 (JMAP Mail) and why JMAP is vastly superior to IMAP for high-volume exports.
-* **[MCP Server Guide](MCP-Server-Guide)**: Complete 15-tool (`8` read-only + `7` mutating) `mail2rust-mcp` agent reference and walkthrough.
 
 ### 3. Internals & Client Tuning
 * **[Migration Best Practices and Tuning](Migration-Best-Practices-and-Tuning)**: Algorithmic mitigation strategies, adaptive exponential backoff, concurrency clamping, UID range paging, and non-destructive inspection (`BODY.PEEK[]`).
-* **[Cross-Engine Compatibility and Checkpoints](Cross-Engine-Compatibility-and-Checkpoints)**: The decoupled interoperability contract, JSON checkpoints, SQLite WAL state cache, and test harness parity between Python (`mail2mail`) and Rust (`mail2rust`).
+* **[Cross-Engine Compatibility and Checkpoints](Cross-Engine-Compatibility-and-Checkpoints)**: The decoupled interoperability contract, JSON/JSONL checkpoints, and test harness parity between Python (`mail2mail`) and Rust (`mail2rust`).
 
 ### 4. Binary Specifications & Format Internals
 * **[MAPI and CFBF Binary Specifications](MAPI-and-CFBF-Binary-Specifications)**: Microsoft Compound File Binary Format ([MS-CFB]), Outlook `.msg` ([MS-OXMSG]), and MAPI property tag specifications without requiring Windows DLLs.

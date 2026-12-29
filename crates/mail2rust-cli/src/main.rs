@@ -369,7 +369,7 @@ enum Commands {
         #[arg(short, long, alias = "output", default_value = "samples")]
         output_dir: PathBuf,
     },
-    /// Launch the pure-Rust native GUI studio (Win32 default on Windows; Iced on Linux/macOS or with --iced)
+    /// Launch the pure-Rust native GUI studio (Win32 default on Windows; Iced on Linux or with --iced)
     Gui {
         /// Optional mailbox file or folder path to open on launch
         #[arg(value_name = "PATH")]
@@ -556,6 +556,9 @@ enum Commands {
         /// Directory for persistent cross-process rollback snapshot authentication (optional)
         #[arg(long, value_name = "PATH")]
         rollback_dir: Option<PathBuf>,
+        /// Forbid writes inside this directory (repeatable)
+        #[arg(long = "protected-root", value_name = "PATH")]
+        protected_roots: Vec<PathBuf>,
     },
     /// Inspect or safely edit Outlook AutoComplete (.NK2 / Stream_Autocomplete_*.dat)
     Nk2 {
@@ -1942,11 +1945,13 @@ mod tests {
                 allow_mutating,
                 dry_run_only,
                 rollback_dir,
+                protected_roots,
             }) => {
                 assert!(!tools);
                 assert!(!allow_mutating);
                 assert!(dry_run_only);
                 assert!(rollback_dir.is_none());
+                assert!(protected_roots.is_empty());
                 assert_eq!(
                     mail2rust_mcp::PolicyMode::from_flags(allow_mutating, dry_run_only),
                     mail2rust_mcp::PolicyMode::DryRunOnly

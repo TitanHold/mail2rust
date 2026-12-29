@@ -40,7 +40,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "mail2rust-iced [PATH] [--path DIR_OR_FILE] [--sample] [--pick] [--cockpit]\n\
-                     Launch the cross-platform Iced 0.14 desktop studio for mail2rust (Linux, macOS, Windows)."
+                     Launch the cross-platform Iced 0.14 desktop studio for mail2rust (Windows, Linux)."
                 );
                 std::process::exit(0);
             }

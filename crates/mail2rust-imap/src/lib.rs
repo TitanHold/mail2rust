@@ -638,8 +638,11 @@ impl ImapClient {
                     msgs_since_last_flush += 1;
                     checkpoint.migrated_message_ids.insert(msg.message_id.clone());
                     checkpoint.total_messages_migrated += 1;
-                    checkpoint.total_bytes_migrated +=
-                        msg.body_text.len() + msg.body_html.as_ref().map_or(0, |h| h.len());
+                    checkpoint.total_bytes_migrated = checkpoint.total_bytes_migrated.saturating_add(
+                        msg.body_text
+                            .len()
+                            .saturating_add(msg.body_html.as_ref().map_or(0, |h| h.len())),
+                    );
 
                     let mark = checkpoint
                         .folder_high_watermarks

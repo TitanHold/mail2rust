@@ -107,7 +107,7 @@ mail2rust/
 │   ├── mail2rust-mcp/             # Model Context Protocol (MCP) server (15 tools, PolicyMode gates via guap-mcp)
 │   ├── mail2rust-cli/             # Unified command-line interface binary (`mail2rust`)
 │   ├── mail2rust-win32/           # Zero-GPU native Win32 studio built on WinSafe (`winsafe 0.0.29`) + guap-gui-win32
-│   └── mail2rust-iced/            # Cross-platform pure-Rust GUI studio built on Iced 0.14 (`wgpu` + `tiny-skia`) + guap-gui-iced
+│   └── mail2rust-iced/            # Cross-platform pure-Rust GUI studio built on Iced 0.14 (`tiny-skia` software renderer) + guap-gui-iced
 └── tests/                         # End-to-end integration and mutational fuzz test suites
 ```
 
@@ -468,13 +468,13 @@ Because Proton Mail enforces client-side zero-access encryption (OpenPGP), direc
 1. **Terminal Setup Guide**: Run `mail2rust app-passwords proton` for step-by-step instructions.
 2. **Ingest Live Decrypted Proton Mail**:
    ```bash
-   # Connect to local Proton Mail Bridge (default port 1143 with self-signed TLS)
+   # Connect to local Proton Mail Bridge (default port 1143; strict TLS verification is enforced,
+   # or pass --no-tls for loopback-only 127.0.0.1/localhost local Bridge connections)
    mail2rust imap \
      --host "127.0.0.1" \
      --port 1143 \
      --username "user@proton.me" \
      --password "<BRIDGE_GENERATED_PASSWORD>" \
-     --insecure \
      -o "proton_archive.pst"
    ```
 3. **Server-to-Server Migration Between Proton and Other Providers**:
@@ -487,10 +487,9 @@ Because Proton Mail enforces client-side zero-access encryption (OpenPGP), direc
      --dst-host "127.0.0.1" \
      --dst-port 1143 \
      --dst-user "user@proton.me" \
-     --dst-pass "<BRIDGE_GENERATED_PASSWORD>" \
-     --insecure
+     --dst-pass "<BRIDGE_GENERATED_PASSWORD>"
    ```
-4. **GUI Studio**: Click the **Proton (Bridge)** preset in the IMAP Connection or IMAP-to-IMAP Account Sync modals to automatically set host `127.0.0.1`, port `1143`, and self-signed TLS certificate acceptance.
+4. **GUI Studio**: Click the **Proton (Bridge)** preset in the IMAP Connection or IMAP-to-IMAP Account Sync modals to automatically set host `127.0.0.1` and port `1143` (strict TLS certificate validation is enforced; trust Bridge's local certificate or use loopback-only plaintext mode).
 5. **Static Archive Ingestion**: Exported `.mbox` and `.eml` archives from the Proton Mail Export Tool can also be merged, converted, or audited directly via `mail2rust convert` and `mail2rust merge`.
 
 #### Automated Diagnostics & GUI Support

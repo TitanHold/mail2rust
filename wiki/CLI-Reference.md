@@ -96,9 +96,10 @@ mail2rust validate-pst [PST_FILE] [--password <PASS>]
 ```bash
 mail2rust imap --host <HOST> [--port 993] -u|--username <USER> [-p|--password <PASS>] \
   [--auth-method password|xoauth2|oauthbearer] [--oauth-token <TOKEN>] \
-  [--no-tls] [--insecure] -o|--output <PATH> [--folders <LIST>] \
+  [--no-tls] -o|--output <PATH> [--folders <LIST>] \
   [--max-per-folder <N>] [--since <DATE>] [--checkpoint <PATH>]
 ```
+*(Strict TLS certificate validation is always enforced; the legacy `--insecure` flag is accepted only as a deprecated no-op.)*
 
 ### 10. `imap-sync` — Zero-Disk Server-to-Server IMAP Migration
 ```bash
@@ -107,9 +108,10 @@ mail2rust imap-sync \
   [--src-auth-method password|xoauth2|oauthbearer] [--src-oauth-token <TOKEN>] [--no-src-tls] \
   --dst-host <HOST> [--dst-port 993] --dst-user <USER> [--dst-pass <PASS>] \
   [--dst-auth-method password|xoauth2|oauthbearer] [--dst-oauth-token <TOKEN>] [--no-dst-tls] \
-  [--insecure] [--folders <LIST>] [--folder-prefix <PREFIX>] [--max-per-folder <N>] \
+  [--folders <LIST>] [--folder-prefix <PREFIX>] [--max-per-folder <N>] \
   [--no-flags] [--no-dates] [--dry-run]
 ```
+*(Strict TLS certificate validation is always enforced; the legacy `--insecure` flag is accepted only as a deprecated no-op.)*
 
 ### 11. `merge` — Multi-Format Mailbox Consolidation
 ```bash

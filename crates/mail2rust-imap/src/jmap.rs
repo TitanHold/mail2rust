@@ -493,7 +493,7 @@ impl JmapClient {
                     let msg = jmap_item_to_email_message(item, &mailbox_name_map);
                     checkpoint.migrated_message_ids.insert(msg.id.clone());
                     checkpoint.total_messages_migrated += 1;
-                    checkpoint.total_bytes_migrated += msg.size_bytes;
+                    checkpoint.total_bytes_migrated = checkpoint.total_bytes_migrated.saturating_add(msg.size_bytes);
                     total_ingested += 1;
                     msgs_since_last_flush += 1;
 

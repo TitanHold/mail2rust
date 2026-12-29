@@ -70,7 +70,7 @@ fn main() {
     #[cfg(not(windows))]
     {
         let _ = launch_args;
-        eprintln!("mail2rust-win32 is a Windows-native Win32 binary. Run `mail2rust-iced` on Linux/macOS.");
+        eprintln!("mail2rust-win32 is a Windows-native Win32 binary. Run `mail2rust-iced` on Linux.");
         std::process::exit(1);
     }
 }
