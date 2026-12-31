@@ -151,6 +151,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "large sequence/byte cap stress test; verified natively")]
     fn test_mh_sequences_ignores_inverted_ranges_merges_repeats_and_caps_ranges_and_bytes() {
         let dir = tempdir().unwrap();
         // Inverted range 10-5 is ignored; repeated sequence names merge

@@ -310,6 +310,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "50k-repeat wall-clock linear-time test; verified natively")]
     fn test_rfc2047_repeated_unclosed_is_linear_time() {
         let hostile = "=?a?b?x".repeat(50_000);
         let start = std::time::Instant::now();
