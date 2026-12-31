@@ -599,6 +599,7 @@ Or use the standalone `mail2rust-mcp` binary package configured in [`smithery.ya
 ## Security Hardening & Supply Chain
 
 - **`#![forbid(unsafe_code)]` Core & Tooling**: Compiled with `#![forbid(unsafe_code)]` across 12 of 13 workspace crates (`core`, `pst`, `eml`, `mbox`, `filter`, `forensics`, `sync`, `imap`, `outlook`, `mcp`, `cli`, and `iced`; `unsafe` isolated strictly to native Win32 windowing calls in `mail2rust-win32`).
+- **Standards & Hardening**: See [Security & Stability](https://github.com/TitanHold/mail2rust/wiki/Security-and-Stability) and [`guap-kit/docs/RUST_HARDENING_STANDARDS.md`](https://github.com/TitanHold/guap-kit/blob/main/docs/RUST_HARDENING_STANDARDS.md) (`[workspace.lints]`, `zerocopy`, `proptest`, `nextest`/Miri verification, `cargo deny`, and UI consolidation roadmap).
 - **Air-Gapped HTML Index CSP**: Generated interactive HTML deliverable indexes enforce `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';` with zero external requests.
 - **MSVC Binary Mitigations & SBOM**: Windows `x86_64` MSVC release builds combine `/STACK:16777216`, Control Flow Guard (`-C control-flow-guard=on`), and CET Shadow Stack (`/CETCOMPAT`), and all release archives ship `SBOM-crates.txt` (`cargo tree --workspace --locked`).
 

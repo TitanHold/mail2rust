@@ -188,7 +188,7 @@ pub fn decode_base64_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     const B64_TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut lookup = [255u8; 256];
     for (i, &b) in B64_TABLE.iter().enumerate() {
-        lookup[b as usize] = i as u8;
+        lookup[b as usize] = u8::try_from(i).unwrap_or(255);
     }
 
     let mut output = Vec::with_capacity(data.len() * 3 / 4);
@@ -310,6 +310,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "50k-repeat wall-clock linear-time test; verified natively")]
     fn test_rfc2047_repeated_unclosed_is_linear_time() {
         let hostile = "=?a?b?x".repeat(50_000);
         let start = std::time::Instant::now();

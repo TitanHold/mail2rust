@@ -452,6 +452,7 @@ fn decode_utf16le_multi(bytes: &[u8]) -> Vec<String> {
 
 /// Serializes an in-memory `RegKeyNode` tree into a valid Windows `regf` hive binary (`NTUSER.DAT`/`SOFTWARE`)
 /// for deterministic synthetic fixture tests.
+#[allow(clippy::cast_possible_truncation)]
 pub fn build_synthetic_regf_hive(root: &RegKeyNode) -> Vec<u8> {
     let mut bins = vec![0u8; 32]; // hbin header placeholder
     let root_off = write_nk_recursive(root, NIL_OFFSET, &mut bins);
@@ -484,6 +485,7 @@ pub fn build_synthetic_regf_hive(root: &RegKeyNode) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn alloc_regf_cell(bins: &mut Vec<u8>, payload: &[u8]) -> u32 {
     let raw_len = 4 + payload.len();
     let aligned_len = raw_len.div_ceil(8) * 8;
@@ -495,6 +497,7 @@ fn alloc_regf_cell(bins: &mut Vec<u8>, payload: &[u8]) -> u32 {
     rel_off
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn write_nk_recursive(node: &RegKeyNode, parent_off: u32, bins: &mut Vec<u8>) -> u32 {
     // Write values first
     let mut vk_offsets = Vec::with_capacity(node.values.len());
@@ -554,6 +557,7 @@ fn write_nk_recursive(node: &RegKeyNode, parent_off: u32, bins: &mut Vec<u8>) ->
     alloc_regf_cell(bins, &nk)
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn write_vk_cell(name: &str, val: &RegValue, bins: &mut Vec<u8>) -> u32 {
     let (data_type, raw_data): (u32, Vec<u8>) = match val {
         RegValue::String(s) => (1, crate::time::encode_utf16le_nul(s)),
@@ -594,6 +598,7 @@ fn write_vk_cell(name: &str, val: &RegValue, bins: &mut Vec<u8>) -> u32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
     use std::time::Instant;

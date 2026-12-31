@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use chrono::Utc;
 use mail2rust_core::{Attachment, EmailAddress, EmailMessage, FormatSniffer, Importance, MailboxFormat, MessageFlags};
 use mail2rust_eml::{EmlExporter, EmlLayout};

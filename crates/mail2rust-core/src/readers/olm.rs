@@ -185,6 +185,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in Deflate drop")]
     fn test_olm_reader_parses_valid_entry() {
         let xml = b"<email><OP:messageSubject>Hello OLM</OP:messageSubject><OP:messageSenderAddress>a@example.com</OP:messageSenderAddress><OP:messageBody>Body text</OP:messageBody></email>";
         let archive = build_olm_zip(&[("com.microsoft.__Messages/Inbox/message_0001.xml", xml)]);
@@ -194,6 +195,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in Deflate drop")]
     fn test_olm_reader_rejects_oversized_entry_zip_bomb() {
         // Compress > MAX_OLM_ENTRY_BYTES of zeros into a tiny deflated ZIP entry.
         let mut cursor = Cursor::new(Vec::new());
@@ -204,7 +206,7 @@ mod tests {
                 .start_file("com.microsoft.__Messages/Inbox/message_bomb.xml", options)
                 .expect("start_file");
             let chunk = vec![b'A'; 64 * 1024];
-            let target = (MAX_OLM_ENTRY_BYTES as usize) + 64 * 1024;
+            let target = usize::try_from(MAX_OLM_ENTRY_BYTES).unwrap() + 64 * 1024;
             let mut written = 0;
             while written < target {
                 writer.write_all(&chunk).expect("write_all");
@@ -223,6 +225,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in Deflate drop")]
     fn test_olm_reader_rejects_cumulative_zip_bomb() {
         let payload = vec![b'X'; 4096];
         let archive = build_olm_zip(&[

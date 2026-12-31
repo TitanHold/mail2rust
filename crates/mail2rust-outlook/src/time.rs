@@ -10,7 +10,7 @@ pub fn filetime_to_datetime(ft: u64) -> Option<DateTime<Utc>> {
     }
     let ticks_since_unix = ft - FILETIME_UNIX_EPOCH_TICKS;
     let secs = i64::try_from(ticks_since_unix / 10_000_000).ok()?;
-    let nsecs = ((ticks_since_unix % 10_000_000) * 100) as u32;
+    let nsecs = u32::try_from((ticks_since_unix % 10_000_000) * 100).ok()?;
     Utc.timestamp_opt(secs, nsecs).single()
 }
 

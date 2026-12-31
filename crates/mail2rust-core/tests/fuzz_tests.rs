@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use mail2rust_core::{BabylReader, EmlReader, EmlxReader, FormatSniffer, MboxReader, MmdfReader, MsgReader};
 use std::io::Cursor;
 use tempfile::tempdir;
@@ -26,12 +28,12 @@ impl FuzzRng {
         if bound == 0 {
             0
         } else {
-            (self.next_u64() as usize) % bound
+            usize::try_from(self.next_u64() % u64::try_from(bound).unwrap_or(1)).unwrap_or(0)
         }
     }
 
     fn next_u8(&mut self) -> u8 {
-        (self.next_u64() & 0xFF) as u8
+        u8::try_from(self.next_u64() & 0xFF).unwrap_or(0)
     }
 
     fn mutate(&mut self, data: &mut Vec<u8>) {

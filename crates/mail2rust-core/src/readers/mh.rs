@@ -151,6 +151,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "large sequence/byte cap stress test; verified natively")]
     fn test_mh_sequences_ignores_inverted_ranges_merges_repeats_and_caps_ranges_and_bytes() {
         let dir = tempdir().unwrap();
         // Inverted range 10-5 is ignored; repeated sequence names merge
@@ -184,7 +185,7 @@ mod tests {
         // File size cap at MAX_MH_SEQUENCES_BYTES (1 MiB)
         let big_dir = tempdir().unwrap();
         let mut big = String::from("unseen: 1\n");
-        big.push_str(&" ".repeat(MAX_MH_SEQUENCES_BYTES as usize + 4096));
+        big.push_str(&" ".repeat(usize::try_from(MAX_MH_SEQUENCES_BYTES).unwrap() + 4096));
         big.push_str("\nflagged: 99\n");
         std::fs::write(big_dir.path().join(".mh_sequences"), big).unwrap();
         let big_seqs = MhReader::parse_sequences(big_dir.path());

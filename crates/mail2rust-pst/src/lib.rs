@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(messages.len(), 800);
 
         // Exceeding 16-bit offset limit must return InvalidData instead of silently truncating.
-        let too_many: Vec<u32> = (0..(ltp::MAX_SUBITEM_TABLE_7C_ENTRIES as u32 + 10)).collect();
+        let too_many: Vec<u32> = (0..(u32::try_from(ltp::MAX_SUBITEM_TABLE_7C_ENTRIES).unwrap() + 10)).collect();
         let err = ltp::try_build_subitem_table_7c(&too_many).expect_err("must reject >65535B 0x7C table");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }

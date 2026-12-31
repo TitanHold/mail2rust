@@ -45,10 +45,11 @@ pub fn parse_size_bytes(val: &str) -> Result<usize, String> {
         _ => return Err(format!("Unrecognized size unit in '{}': '{}'", val, unit_part)),
     };
 
-    if bytes > usize::MAX as f64 {
+    if !bytes.is_finite() || bytes < 0.0 || bytes > usize::MAX as f64 {
         return Err(format!("Size exceeds maximum allowed: '{}'", val));
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     Ok(bytes as usize)
 }
 
@@ -609,10 +610,7 @@ mod tests {
         assert_eq!(parse_size_bytes("20GB").unwrap(), 20 * 1024 * 1024 * 1024);
         assert_eq!(parse_size_bytes("20 gb").unwrap(), 20 * 1024 * 1024 * 1024);
         assert_eq!(parse_size_bytes("500MB").unwrap(), 500 * 1024 * 1024);
-        assert_eq!(
-            parse_size_bytes("1.5G").unwrap(),
-            (1.5 * 1024.0 * 1024.0 * 1024.0) as usize
-        );
+        assert_eq!(parse_size_bytes("1.5G").unwrap(), 1_610_612_736);
         assert_eq!(parse_size_bytes("100KB").unwrap(), 100 * 1024);
         assert_eq!(parse_size_bytes("1024B").unwrap(), 1024);
         assert_eq!(parse_size_bytes("0").unwrap(), 0);

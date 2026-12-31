@@ -274,6 +274,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in Deflate drop")]
     fn test_archive_zip_rejects_oversized_entry_bomb() {
         let mut bomb_eml = b"From: a@example.com\r\nSubject: Bomb\r\n\r\n".to_vec();
         bomb_eml.extend(std::iter::repeat_n(b'A', 8192));
@@ -288,6 +289,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in Deflate drop")]
     fn test_archive_zip_rejects_cumulative_bomb() {
         let mut part = b"From: a@example.com\r\nSubject: Part\r\n\r\n".to_vec();
         part.extend(std::iter::repeat_n(b'B', 2000));
@@ -302,6 +304,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in Deflate drop")]
     fn test_archive_zip_propagates_nested_olm_limit_error() {
         let mut big_xml = b"<email><OP:messageSubject>Nested OLM Bomb</OP:messageSubject><OP:messageBody>".to_vec();
         big_xml.extend(std::iter::repeat_n(b'X', 8192));
@@ -320,6 +323,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in GzEncoder drop")]
     fn test_archive_gz_rejects_oversized_decompression_bomb() {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder
@@ -337,6 +341,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in GzEncoder drop")]
     fn test_archive_sanitizes_traversal_folder_segments() {
         let eml = b"From: a@example.com\r\nSubject: Traversal\r\n\r\nSafe body";
         let archive = build_zip(&[

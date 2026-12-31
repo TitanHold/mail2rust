@@ -1,12 +1,96 @@
 use byteorder::{LittleEndian, WriteBytesExt};
 use crc32fast::Hasher;
 use std::io::{self, Write};
+use zerocopy::big_endian::U32 as BeU32;
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 pub const PST_UNICODE_MAGIC: u32 = 0x4E44424E; // "!BDN"
 pub const PST_CLIENT_MAGIC: u16 = 0x4D53; // "SM" (bytes 53 4D when written little-endian)
 pub const PST_UNICODE_VER: u16 = 23; // Outlook 2003 - 2024 / M365
 pub const PST_CLIENT_VER: u16 = 19;
 pub const PST_HEADER_SIZE: usize = 564; // MS-PST file header is 564 bytes
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+pub struct PstHeaderRaw {
+    pub magic_be: BeU32,
+    pub _pad_04: [u8; 6],
+    pub w_ver: U16,
+    pub _pad_0c: [u8; 168],
+    pub root_brefs: [u8; 72],
+    pub _pad_fc: [u8; 209],
+    pub b_crypt_method_ansi: u8,
+    pub _pad_1ce: [u8; 51],
+    pub b_crypt_method_unicode: u8,
+    pub _pad_202: [u8; 50],
+}
+
+const _: () = assert!(size_of::<PstHeaderRaw>() == PST_HEADER_SIZE);
+
+impl PstHeaderRaw {
+    fn read_u32_in_brefs(&self, rel: usize) -> u64 {
+        U32::ref_from_bytes(&self.root_brefs[rel..rel + 4])
+            .map(|v| u64::from(v.get()))
+            .unwrap_or(0)
+    }
+
+    fn read_u64_in_brefs(&self, rel: usize) -> u64 {
+        U64::ref_from_bytes(&self.root_brefs[rel..rel + 8])
+            .map(|v| v.get())
+            .unwrap_or(0)
+    }
+
+    pub fn ansi_roots(&self) -> (u64, u64, u64, u64) {
+        (
+            self.read_u32_in_brefs(0x04),
+            self.read_u32_in_brefs(0x08),
+            self.read_u32_in_brefs(0x0C),
+            self.read_u32_in_brefs(0x10),
+        )
+    }
+
+    /// Reads `(bid, offset)` pair at `rel_to_0xb4` within `root_brefs`.
+    pub fn unicode_bref_pair(&self, rel_to_0xb4: usize) -> (u64, u64) {
+        (
+            self.read_u64_in_brefs(rel_to_0xb4),
+            self.read_u64_in_brefs(rel_to_0xb4 + 8),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+pub struct BtreePageTrailerRaw {
+    pub c_ent: u8,
+    pub c_ent_max: u8,
+    pub cb_ent: u8,
+    pub c_level: u8,
+    pub dw_padding: U32,
+    pub ptype: u8,
+    pub ptype_repeat: u8,
+    pub w_sig: U16,
+    pub dw_crc: U32,
+    pub bid: U64,
+}
+
+const _: () = assert!(size_of::<BtreePageTrailerRaw>() == 24);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+pub struct BtreePageTrailerAnsiRaw {
+    pub c_ent: u8,
+    pub c_ent_max: u8,
+    pub cb_ent: u8,
+    pub c_level: u8,
+    pub ptype: u8,
+    pub ptype_repeat: u8,
+    pub w_sig: U16,
+    pub bid: U32,
+    pub dw_crc: U32,
+}
+
+const _: () = assert!(size_of::<BtreePageTrailerAnsiRaw>() == 16);
 
 pub const PST_PAGE_SIZE: usize = 512;
 pub const PST_PAGE_DATA_SIZE: usize = 496;
@@ -138,6 +222,7 @@ pub fn depermute_bytes(data: &mut [u8]) {
 
 /// NDB_CRYPT_CYCLIC symmetric cipher per Microsoft [MS-PST] 5.2.
 /// Encodes or decodes data blocks in place; the key is the low 32 bits of the block BID.
+#[allow(clippy::cast_possible_truncation)]
 pub fn cyclic_crypt(buf: &mut [u8], bid: u64) {
     let key = bid as u32;
     let mut w = (key ^ (key >> 16)) as u16;

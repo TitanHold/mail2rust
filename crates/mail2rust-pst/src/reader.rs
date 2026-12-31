@@ -8,12 +8,13 @@ use crate::ltp::{
     ParsedPropertyContext, TableContext, filetime_to_datetime, mail2rust_chunk_tag,
 };
 use crate::ndb::{
-    NDB_CRYPT_CYCLIC, NDB_CRYPT_NONE, NDB_CRYPT_PERMUTE, NID_ATTACHMENT_TABLE, NID_MESSAGE_STORE, NID_NAME_TO_ID_MAP,
-    NID_RECIPIENT_TABLE, NID_ROOT_FOLDER, NID_TYPE_ATTACHMENT, PST_HEADER_SIZE, PST_PAGE_DATA_SIZE, PST_PAGE_SIZE,
-    PTYPE_BBT, PTYPE_NBT, PstEncryption, compute_pst_password_crc, cyclic_crypt, depermute_bytes,
+    BtreePageTrailerAnsiRaw, BtreePageTrailerRaw, NDB_CRYPT_CYCLIC, NDB_CRYPT_NONE, NDB_CRYPT_PERMUTE,
+    NID_ATTACHMENT_TABLE, NID_MESSAGE_STORE, NID_NAME_TO_ID_MAP, NID_RECIPIENT_TABLE, NID_ROOT_FOLDER,
+    NID_TYPE_ATTACHMENT, PST_HEADER_SIZE, PST_PAGE_DATA_SIZE, PST_PAGE_SIZE, PTYPE_BBT, PTYPE_NBT, PstEncryption,
+    PstHeaderRaw, compute_pst_password_crc, cyclic_crypt, depermute_bytes,
 };
 use crate::preserve::PreservedMessage;
-use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
+use byteorder::{LittleEndian, ReadBytesExt};
 use chrono::{DateTime, Utc};
 use mail2rust_core::{Attachment, EmailAddress, EmailMessage, Importance, MapiProperty, MessageFlags};
 use std::collections::{HashMap, HashSet};
@@ -21,6 +22,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use tracing::{debug, info};
+use zerocopy::FromBytes;
 
 /// Maximum cumulative bytes assembled for a single PST data/HTML stream (64 MiB).
 pub const MAX_PST_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -71,12 +73,14 @@ pub struct PstReader<R: Read + Seek> {
 impl<R: Read + Seek> PstReader<R> {
     pub fn open(mut reader: R) -> io::Result<Self> {
         reader.seek(SeekFrom::Start(0))?;
-        let mut header = [0u8; PST_HEADER_SIZE];
-        reader.read_exact(&mut header)?;
+        let mut header_buf = [0u8; PST_HEADER_SIZE];
+        reader.read_exact(&mut header_buf)?;
+        let header = PstHeaderRaw::ref_from_bytes(&header_buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "failed to map PST header"))?;
 
         // Magic check
-        let magic_val = (&header[0x00..0x04]).read_u32::<BigEndian>()?;
-        let version = (&header[0x0A..0x0C]).read_u16::<LittleEndian>()?;
+        let magic_val = header.magic_be.get();
+        let version = header.w_ver.get();
         let is_ansi = version <= 0x000F && magic_val == 0x2142444E;
         let format_name = if is_ansi {
             "Microsoft Outlook PST (ANSI)".to_string()
@@ -89,13 +93,13 @@ impl<R: Read + Seek> PstReader<R> {
         };
 
         let crypt_method = if is_ansi {
-            header[0x1CD]
+            header.b_crypt_method_ansi
         } else {
-            let c = header[0x201];
+            let c = header.b_crypt_method_unicode;
             if c == NDB_CRYPT_NONE || c == NDB_CRYPT_PERMUTE || c == NDB_CRYPT_CYCLIC {
                 c
             } else {
-                header[0x1CD]
+                header.b_crypt_method_ansi
             }
         };
         info!(format = %format_name, crypt = crypt_method, "Opened PST/OST container for reading");
@@ -105,38 +109,29 @@ impl<R: Read + Seek> PstReader<R> {
         // ANSI (32-bit) files keep 32-bit root fields at 0xB8/0xBC (NBT) and 0xC0/0xC4 (BBT);
         // Unicode files use spec 0xD8/0xE0 and 0xE8/0xF0 with +4 and 0xB4/0xC4 fallbacks.
         let (nbt_bid, nbt_offset, bbt_bid, bbt_offset) = if is_ansi {
-            let read32 = |off: usize| -> u64 { u32::from_le_bytes(header[off..off + 4].try_into().unwrap()) as u64 };
-            (read32(0xB8), read32(0xBC), read32(0xC0), read32(0xC4))
+            header.ansi_roots()
         } else {
-            let nbt_bid_u = (&header[0xD8..0xE0]).read_u64::<LittleEndian>()?;
-            let nbt_off_u = (&header[0xE0..0xE8]).read_u64::<LittleEndian>()?;
+            let (nbt_bid_u, nbt_off_u) = header.unicode_bref_pair(0xD8 - 0xB4);
             let (nbt_bid, nbt_offset) = if nbt_bid_u > 0 && nbt_off_u > 0 && nbt_off_u < file_len {
                 (nbt_bid_u, nbt_off_u)
             } else {
-                let nbt_bid_u2 = (&header[0xDC..0xE4]).read_u64::<LittleEndian>()?;
-                let nbt_off_u2 = (&header[0xE4..0xEC]).read_u64::<LittleEndian>()?;
+                let (nbt_bid_u2, nbt_off_u2) = header.unicode_bref_pair(0xDC - 0xB4);
                 if nbt_bid_u2 > 0 && nbt_off_u2 > 0 && nbt_off_u2 < file_len {
                     (nbt_bid_u2, nbt_off_u2)
                 } else {
-                    let b = (&header[0xB4..0xBC]).read_u64::<LittleEndian>()?;
-                    let o = (&header[0xBC..0xC4]).read_u64::<LittleEndian>()?;
-                    (b, o)
+                    header.unicode_bref_pair(0)
                 }
             };
 
-            let bbt_bid_u = (&header[0xE8..0xF0]).read_u64::<LittleEndian>()?;
-            let bbt_off_u = (&header[0xF0..0xF8]).read_u64::<LittleEndian>()?;
+            let (bbt_bid_u, bbt_off_u) = header.unicode_bref_pair(0xE8 - 0xB4);
             let (bbt_bid, bbt_offset) = if bbt_bid_u > 0 && bbt_off_u > 0 && bbt_off_u < file_len {
                 (bbt_bid_u, bbt_off_u)
             } else {
-                let bbt_bid_u2 = (&header[0xEC..0xF4]).read_u64::<LittleEndian>()?;
-                let bbt_off_u2 = (&header[0xF4..0xFC]).read_u64::<LittleEndian>()?;
+                let (bbt_bid_u2, bbt_off_u2) = header.unicode_bref_pair(0xEC - 0xB4);
                 if bbt_bid_u2 > 0 && bbt_off_u2 > 0 && bbt_off_u2 < file_len {
                     (bbt_bid_u2, bbt_off_u2)
                 } else {
-                    let b = (&header[0xC4..0xCC]).read_u64::<LittleEndian>()?;
-                    let o = (&header[0xCC..0xD4]).read_u64::<LittleEndian>()?;
-                    (b, o)
+                    header.unicode_bref_pair(0xC4 - 0xB4)
                 }
             };
             (nbt_bid, nbt_offset, bbt_bid, bbt_offset)
@@ -393,6 +388,7 @@ impl<R: Read + Seek> PstReader<R> {
                         u32::from_le_bytes(block[base + 8..base + 12].try_into().unwrap_or([0; 4])) as u64,
                     )
                 } else {
+                    #[allow(clippy::cast_possible_truncation)]
                     (
                         u64::from_le_bytes(block[base..base + 8].try_into().unwrap_or([0; 8])) as u32,
                         u64::from_le_bytes(block[base + 8..base + 16].try_into().unwrap_or([0; 8])),
@@ -908,7 +904,7 @@ impl<R: Read + Seek> PstReader<R> {
             return Ok(Vec::new());
         }
 
-        let mut data = Vec::with_capacity(stream_len as usize);
+        let mut data = Vec::with_capacity(usize::try_from(stream_len).unwrap_or(0));
         self.reader.by_ref().take(MAX_CARVE_BYTES + 1).read_to_end(&mut data)?;
         if (data.len() as u64) > MAX_CARVE_BYTES {
             return Ok(Vec::new());
@@ -929,7 +925,13 @@ impl<R: Read + Seek> PstReader<R> {
             if let Some(pc) = ParsedPropertyContext::parse(chunk)
                 && (pc.get_string_w(PR_SUBJECT_W).is_some() || pc.get_string_w(PR_BODY_W).is_some())
             {
-                let msg = self.build_email_message(offset as u32, 0, &pc, vec!["Recovered Items".to_string()], &[]);
+                let msg = self.build_email_message(
+                    u32::try_from(offset).unwrap_or(u32::MAX),
+                    0,
+                    &pc,
+                    vec!["Recovered Items".to_string()],
+                    &[],
+                );
                 carved_bytes = carved_bytes
                     .saturating_add(msg.body_text.len())
                     .saturating_add(msg.subject.len());
@@ -946,7 +948,13 @@ impl<R: Read + Seek> PstReader<R> {
                 if let Some(pc) = ParsedPropertyContext::parse(&dep_buf)
                     && (pc.get_string_w(PR_SUBJECT_W).is_some() || pc.get_string_w(PR_BODY_W).is_some())
                 {
-                    let msg = self.build_email_message(offset as u32, 0, &pc, vec!["Recovered Items".to_string()], &[]);
+                    let msg = self.build_email_message(
+                        u32::try_from(offset).unwrap_or(u32::MAX),
+                        0,
+                        &pc,
+                        vec!["Recovered Items".to_string()],
+                        &[],
+                    );
                     carved_bytes = carved_bytes
                         .saturating_add(msg.body_text.len())
                         .saturating_add(msg.subject.len());
@@ -1200,15 +1208,24 @@ fn traverse_bbt<R: Read + Seek>(
     let mut page = [0u8; PST_PAGE_SIZE];
     reader.read_exact(&mut page)?;
 
-    let ptype = page[if is_ansi { 500 } else { 496 }];
+    let (ptype, c_ent, raw_cb_ent, c_level, max_entries_bytes) = if is_ansi {
+        let tr = BtreePageTrailerAnsiRaw::ref_from_bytes(&page[496..512])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "failed to map ANSI BBT trailer"))?;
+        (
+            tr.ptype,
+            tr.c_ent as usize,
+            tr.cb_ent as usize,
+            tr.c_level,
+            PST_PAGE_DATA_SIZE,
+        )
+    } else {
+        let tr = BtreePageTrailerRaw::ref_from_bytes(&page[488..512])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "failed to map Unicode BBT trailer"))?;
+        (tr.ptype, tr.c_ent as usize, tr.cb_ent as usize, tr.c_level, 488usize)
+    };
     if ptype != PTYPE_BBT {
         return Ok(());
     }
-
-    let c_ent = page[if is_ansi { 496 } else { 488 }] as usize;
-    let raw_cb_ent = page[if is_ansi { 498 } else { 490 }] as usize;
-    let c_level = page[if is_ansi { 499 } else { 491 }];
-    let max_entries_bytes = if is_ansi { PST_PAGE_DATA_SIZE } else { 488 };
 
     if c_level == 0 {
         let min_ent = if is_ansi { 12 } else { 24 };
@@ -1340,15 +1357,24 @@ fn traverse_nbt<R: Read + Seek>(
     let mut page = [0u8; PST_PAGE_SIZE];
     reader.read_exact(&mut page)?;
 
-    let ptype = page[if is_ansi { 500 } else { 496 }];
+    let (ptype, c_ent, raw_cb_ent, c_level, max_entries_bytes) = if is_ansi {
+        let tr = BtreePageTrailerAnsiRaw::ref_from_bytes(&page[496..512])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "failed to map ANSI NBT trailer"))?;
+        (
+            tr.ptype,
+            tr.c_ent as usize,
+            tr.cb_ent as usize,
+            tr.c_level,
+            PST_PAGE_DATA_SIZE,
+        )
+    } else {
+        let tr = BtreePageTrailerRaw::ref_from_bytes(&page[488..512])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "failed to map Unicode NBT trailer"))?;
+        (tr.ptype, tr.c_ent as usize, tr.cb_ent as usize, tr.c_level, 488usize)
+    };
     if ptype != PTYPE_NBT {
         return Ok(());
     }
-
-    let c_ent = page[if is_ansi { 496 } else { 488 }] as usize;
-    let raw_cb_ent = page[if is_ansi { 498 } else { 490 }] as usize;
-    let c_level = page[if is_ansi { 499 } else { 491 }];
-    let max_entries_bytes = if is_ansi { PST_PAGE_DATA_SIZE } else { 488 };
 
     if c_level == 0 {
         let min_ent = if is_ansi { 16 } else { 24 };
@@ -1398,9 +1424,11 @@ fn traverse_nbt<R: Read + Seek>(
                 let entry = page.get(base..base + cb_ent).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Truncated Unicode PST NBT leaf entry")
                 })?;
+                #[allow(clippy::cast_possible_truncation)]
                 let nid = u64::from_le_bytes(entry[0..8].try_into().unwrap()) as u32;
                 let bid_data = u64::from_le_bytes(entry[8..16].try_into().unwrap());
                 let bid_sub = u64::from_le_bytes(entry[16..24].try_into().unwrap());
+                #[allow(clippy::cast_possible_truncation)]
                 let nid_parent = if cb_ent >= 28 {
                     u32::from_le_bytes(entry[24..28].try_into().unwrap())
                 } else {
@@ -1638,7 +1666,7 @@ mod tests {
         let mut bbt_map = HashMap::new();
         bbt_map.insert(0x04, (0, 1024));
         bbt_map.insert(0x08, (1024, 1024));
-        bbt_map.insert(0x0A, (2048, xblock.len() as u32));
+        bbt_map.insert(0x0A, (2048, u32::try_from(xblock.len()).unwrap()));
 
         let mut pst = PstReader {
             reader: Cursor::new(backing),
@@ -1675,9 +1703,9 @@ mod tests {
         backing[1024..1024 + bid_list.len()].copy_from_slice(&bid_list);
 
         let mut bbt_map = HashMap::new();
-        bbt_map.insert(0x04, (0, html_chunk.len() as u32));
-        bbt_map.insert(0x08, (256, pad_chunk.len() as u32));
-        bbt_map.insert(0x0C, (1024, bid_list.len() as u32));
+        bbt_map.insert(0x04, (0, u32::try_from(html_chunk.len()).unwrap()));
+        bbt_map.insert(0x08, (256, u32::try_from(pad_chunk.len()).unwrap()));
+        bbt_map.insert(0x0C, (1024, u32::try_from(bid_list.len()).unwrap()));
 
         let mut pst = PstReader {
             reader: Cursor::new(backing),

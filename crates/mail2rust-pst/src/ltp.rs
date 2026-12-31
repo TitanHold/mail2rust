@@ -128,10 +128,12 @@ pub fn try_build_subitem_table_7c(ids: &[u32]) -> io::Result<Vec<u8>> {
         ));
     }
 
+    let index_offset_u16 = u16::try_from(index_offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "0x7C subitem table offset exceeds u16::MAX"))?;
     let mut buf = Vec::with_capacity(index_offset + 14);
 
     // BTH header
-    buf.write_u16::<LittleEndian>(index_offset as u16).unwrap();
+    buf.write_u16::<LittleEndian>(index_offset_u16).unwrap();
     buf.write_u8(0xEC).unwrap();
     buf.write_u8(0x7C).unwrap();
     buf.write_u32::<LittleEndian>(0x40).unwrap(); // 0x7C header reference
@@ -164,7 +166,8 @@ pub fn try_build_subitem_table_7c(ids: &[u32]) -> io::Result<Vec<u8>> {
     // Record entries: one per row
     for (i, id) in ids.iter().enumerate() {
         buf.write_u32::<LittleEndian>(*id).unwrap();
-        buf.write_u32::<LittleEndian>(i as u32).unwrap();
+        buf.write_u32::<LittleEndian>(u32::try_from(i).unwrap_or(u32::MAX))
+            .unwrap();
     }
 
     // Value rows
@@ -175,13 +178,14 @@ pub fn try_build_subitem_table_7c(ids: &[u32]) -> io::Result<Vec<u8>> {
 
     // BTH index: b5, 0x7C header, record entries, values array
     let offsets = [
-        HEADER as u16,
-        header_end as u16,
-        records_end as u16,
-        values_end as u16,
-        index_offset as u16,
+        u16::try_from(HEADER).unwrap_or(u16::MAX),
+        u16::try_from(header_end).unwrap_or(u16::MAX),
+        u16::try_from(records_end).unwrap_or(u16::MAX),
+        u16::try_from(values_end).unwrap_or(u16::MAX),
+        index_offset_u16,
     ];
-    buf.write_u16::<LittleEndian>((offsets.len() - 1) as u16).unwrap();
+    buf.write_u16::<LittleEndian>(u16::try_from(offsets.len() - 1).unwrap_or(u16::MAX))
+        .unwrap();
     buf.write_u16::<LittleEndian>(0).unwrap();
     for offset in offsets {
         buf.write_u16::<LittleEndian>(offset).unwrap();
@@ -206,7 +210,7 @@ pub fn filetime_to_datetime(ft: u64) -> Option<DateTime<Utc>> {
     }
     let ticks_since_unix = ft - FILETIME_UNIX_EPOCH_TICKS;
     let secs = (ticks_since_unix / 10_000_000) as i64;
-    let nsecs = ((ticks_since_unix % 10_000_000) * 100) as u32;
+    let nsecs = u32::try_from((ticks_since_unix % 10_000_000) * 100).ok()?;
     Utc.timestamp_opt(secs, nsecs).single()
 }
 
@@ -702,16 +706,16 @@ impl TableContext {
         let mut buf = Vec::new();
         buf.write_u8(0x7C)?;
         buf.write_u8(0x01)?;
-        buf.write_u16::<LittleEndian>(self.rows.len() as u16)?;
+        buf.write_u16::<LittleEndian>(u16::try_from(self.rows.len()).unwrap_or(u16::MAX))?;
         for row in &self.rows {
             buf.write_u32::<LittleEndian>(row.row_id)?;
-            buf.write_u16::<LittleEndian>(row.properties.len() as u16)?;
+            buf.write_u16::<LittleEndian>(u16::try_from(row.properties.len()).unwrap_or(u16::MAX))?;
             let mut tags: Vec<u32> = row.properties.keys().copied().collect();
             tags.sort_unstable();
             for tag in tags {
                 let val = &row.properties[&tag];
                 buf.write_u32::<LittleEndian>(tag)?;
-                buf.write_u32::<LittleEndian>(val.len() as u32)?;
+                buf.write_u32::<LittleEndian>(u32::try_from(val.len()).unwrap_or(u32::MAX))?;
                 buf.write_all(val)?;
             }
         }
@@ -863,7 +867,7 @@ impl TableContext {
                 .iter()
                 .find(|(idx, _)| *idx == row_idx)
                 .map(|(_, id)| *id)
-                .unwrap_or(row_idx as u32);
+                .unwrap_or_else(|| u32::try_from(row_idx).unwrap_or(u32::MAX));
             rows.push(TableContextRow { row_id, properties });
         }
 
@@ -931,14 +935,14 @@ impl PropertyContext {
     }
 
     pub fn add_mv_binary(&mut self, tag: u32, items: &[Vec<u8>]) {
-        let count = items.len() as u32;
+        let count = u32::try_from(items.len()).unwrap_or(u32::MAX);
         let header_size = 4 + items.len() * 4;
         let mut payload = Vec::with_capacity(header_size + items.iter().map(|i| i.len()).sum::<usize>());
         payload.extend_from_slice(&count.to_le_bytes());
-        let mut cur_off = header_size as u32;
+        let mut cur_off = u32::try_from(header_size).unwrap_or(u32::MAX);
         for item in items {
             payload.extend_from_slice(&cur_off.to_le_bytes());
-            cur_off += item.len() as u32;
+            cur_off = cur_off.saturating_add(u32::try_from(item.len()).unwrap_or(u32::MAX));
         }
         for item in items {
             payload.extend_from_slice(item);
@@ -966,7 +970,9 @@ impl PropertyContext {
                 value[..entry.data.len()].copy_from_slice(&entry.data);
             } else {
                 let start = heap_start + heap.len();
-                let reference = ((3 + heap_ranges.len()) * 32) as u32;
+                let reference = u32::try_from((3 + heap_ranges.len()) * 32).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "property context heap reference overflow")
+                })?;
                 value = reference.to_le_bytes();
                 heap.extend_from_slice(&entry.data);
                 heap_ranges.push((start, start + entry.data.len()));
@@ -975,16 +981,16 @@ impl PropertyContext {
         }
 
         let index_offset = heap_start + heap.len();
-        if index_offset > u16::MAX as usize {
-            return Err(io::Error::new(
+        let index_offset_u16 = u16::try_from(index_offset).map_err(|_| {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "property context exceeds 64 KiB HNHDR limit",
-            ));
-        }
+            )
+        })?;
         let mut buf = Vec::with_capacity(index_offset + 10);
 
         // BTH / HNHDR header
-        buf.write_u16::<LittleEndian>(index_offset as u16)?;
+        buf.write_u16::<LittleEndian>(index_offset_u16)?;
         buf.write_u8(0xEC)?;
         buf.write_u8(0xBC)?;
         buf.write_u32::<LittleEndian>(0x20)?; // reference to b5 header (index 0)
@@ -1007,16 +1013,19 @@ impl PropertyContext {
         debug_assert_eq!(buf.len(), index_offset);
 
         // HNPAGEMAP / BTH index: N values require N+1 offsets.
-        let mut offsets: Vec<u16> = vec![HEADER as u16, entries_start as u16];
+        let mut offsets: Vec<u16> = vec![
+            u16::try_from(HEADER).unwrap_or(u16::MAX),
+            u16::try_from(entries_start).unwrap_or(u16::MAX),
+        ];
         if heap_ranges.is_empty() {
-            offsets.push(index_offset as u16);
+            offsets.push(index_offset_u16);
         } else {
-            offsets.push(heap_ranges[0].0 as u16);
+            offsets.push(u16::try_from(heap_ranges[0].0).unwrap_or(u16::MAX));
             for (_, end) in &heap_ranges {
-                offsets.push(*end as u16);
+                offsets.push(u16::try_from(*end).unwrap_or(u16::MAX));
             }
         }
-        buf.write_u16::<LittleEndian>((offsets.len() - 1) as u16)?;
+        buf.write_u16::<LittleEndian>(u16::try_from(offsets.len() - 1).unwrap_or(u16::MAX))?;
         buf.write_u16::<LittleEndian>(0)?; // cFree
         for offset in offsets {
             buf.write_u16::<LittleEndian>(offset)?;
@@ -1091,11 +1100,11 @@ mod tests {
         let mut offsets: Vec<u16> = vec![12];
         for alloc in allocs {
             buf.extend_from_slice(alloc);
-            offsets.push(buf.len() as u16);
+            offsets.push(u16::try_from(buf.len()).unwrap());
         }
-        let ib_hnpm = buf.len() as u16;
+        let ib_hnpm = u16::try_from(buf.len()).unwrap();
         buf[0..2].copy_from_slice(&ib_hnpm.to_le_bytes());
-        buf.extend_from_slice(&(allocs.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(u16::try_from(allocs.len()).unwrap()).to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes()); // cFree
         for off in offsets {
             buf.extend_from_slice(&off.to_le_bytes());
@@ -1231,9 +1240,9 @@ mod tests {
         buf.extend_from_slice(&count.to_le_bytes());
         for i in 0..count {
             let off = if i % 2 == 0 {
-                table_end as u32
+                u32::try_from(table_end).unwrap()
             } else {
-                payload_len as u32
+                u32::try_from(payload_len).unwrap()
             };
             buf.extend_from_slice(&off.to_le_bytes());
         }

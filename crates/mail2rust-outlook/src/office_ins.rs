@@ -691,7 +691,7 @@ pub fn check_pe_authenticode_present(path: &Path) -> bool {
     }
     // Read PE signature (4) + COFF header (20) + optional header through security data dir (up to 152 bytes).
     let mut nt_buf = [0u8; 24 + 152];
-    let to_read = (file_len - e_lfanew).min(nt_buf.len() as u64) as usize;
+    let to_read = usize::try_from((file_len - e_lfanew).min(nt_buf.len() as u64)).unwrap_or(0);
     if to_read < 24 + 96 || file.read_exact(&mut nt_buf[..to_read]).is_err() {
         return false;
     }
