@@ -3,8 +3,8 @@
 - [Workspace Architecture](Architecture)
 - [Building, Testing & CI/CD](Building-Testing-and-CI-CD)
 
-### Desktop GUIs & Security
-- [Dual-GUI Guide (Win32 & Iced)](Dual-GUI-Guide)
+### Desktop GUI & Security
+- [Desktop GUI Guide (Iced 0.14)](Dual-GUI-Guide)
 - [GUI Framework Decision & Comparison](GUI-Framework-Decision-and-Comparison)
 - [Security & Stability Considerations](Security-and-Stability)
 

@@ -11,12 +11,12 @@ PackageUrl: https://guap.ca/mail2rust/
 License: Apache-2.0
 LicenseUrl: https://github.com/TitanHold/mail2rust/blob/main/LICENSE
 Copyright: Copyright (c) 2026 TitanHold
-ShortDescription: 100% pure-Rust native Win32 (WinSafe) and Iced email migration studio, [MS-PST] container engine, CLI, and MCP server.
+ShortDescription: 100% pure-Rust Iced 0.14 email migration studio, [MS-PST] container engine, CLI, and MCP server.
 Description: >-
   mail2rust is a pure-Rust universal email and mailbox migration suite featuring a clean-room 64-bit Unicode [MS-PST]
-  reader/writer without Outlook COM dependencies, a native zero-GPU Win32 desktop console (mail2rust-win32 via WinSafe),
-  a cross-platform Iced GUI (mail2rust-iced), a full CLI, RFC 6234 SHA-256 Merkle chain-of-custody forensics,
-  direct IMAP/JMAP ingestion, and a JSON-RPC 2.0 stdio MCP server.
+  reader/writer without Outlook COM dependencies, a cross-platform Iced 0.14 GUI (mail2rust-iced, tiny-skia),
+  a full CLI, RFC 6234 SHA-256 Merkle chain-of-custody forensics, direct IMAP/JMAP ingestion,
+  and a JSON-RPC 2.0 stdio MCP server.
 Moniker: mail2rust
 Tags:
   - email
@@ -24,7 +24,6 @@ Tags:
   - mbox
   - imap
   - forensics
-  - win32
   - rust
   - cli
   - gui

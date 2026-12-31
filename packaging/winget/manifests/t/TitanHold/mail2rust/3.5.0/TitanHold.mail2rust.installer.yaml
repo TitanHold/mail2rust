@@ -7,8 +7,6 @@ NestedInstallerType: portable
 NestedInstallerFiles:
   - RelativeFilePath: mail2rust.exe
     PortableCommandAlias: mail2rust
-  - RelativeFilePath: mail2rust-win32.exe
-    PortableCommandAlias: mail2rust-win32
   - RelativeFilePath: mail2rust-iced.exe
     PortableCommandAlias: mail2rust-iced
   - RelativeFilePath: mail2rust-mcp.exe

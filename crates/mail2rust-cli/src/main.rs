@@ -369,12 +369,12 @@ enum Commands {
         #[arg(short, long, alias = "output", default_value = "samples")]
         output_dir: PathBuf,
     },
-    /// Launch the pure-Rust native GUI studio (Win32 default on Windows; Iced on Linux or with --iced)
+    /// Launch the pure-Rust Iced 0.14 desktop GUI studio
     Gui {
         /// Optional mailbox file or folder path to open on launch
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
-        /// Launch the cross-platform Iced GUI instead of the native Win32 GUI on Windows
+        /// Compatibility flag (Iced 0.14 GUI is launched unconditionally)
         #[arg(long)]
         iced: bool,
         /// Load built-in sample mailbox dataset on startup

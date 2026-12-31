@@ -1,6 +1,6 @@
 # CLI Reference (`mail2rust`)
 
-Invoking `mail2rust` with no arguments launches the platform-default desktop GUI (`mail2rust-win32.exe` on Windows; `mail2rust-iced` on Linux).
+Invoking `mail2rust` with no arguments launches the Iced 0.14 desktop GUI (`mail2rust-iced.exe` on Windows; `mail2rust-iced` on Linux).
 
 ---
 
