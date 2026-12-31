@@ -184,7 +184,7 @@ mod tests {
         // File size cap at MAX_MH_SEQUENCES_BYTES (1 MiB)
         let big_dir = tempdir().unwrap();
         let mut big = String::from("unseen: 1\n");
-        big.push_str(&" ".repeat(MAX_MH_SEQUENCES_BYTES as usize + 4096));
+        big.push_str(&" ".repeat(usize::try_from(MAX_MH_SEQUENCES_BYTES).unwrap() + 4096));
         big.push_str("\nflagged: 99\n");
         std::fs::write(big_dir.path().join(".mh_sequences"), big).unwrap();
         let big_seqs = MhReader::parse_sequences(big_dir.path());

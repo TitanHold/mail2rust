@@ -146,7 +146,7 @@ impl CfbContainer {
                 u64::from(u32::from_le_bytes(chunk[0x78..0x7C].try_into().unwrap()))
             };
             entries.push(CfbDirEntry {
-                sid: sid as u32,
+                sid: u32::try_from(sid).unwrap_or(u32::MAX),
                 name,
                 obj_type,
                 left_sib,
@@ -212,6 +212,7 @@ impl CfbContainer {
     }
 
     /// Serializes this CFB tree into a valid 512-byte-sector MS-CFB v3 container.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn serialize(&self) -> Vec<u8> {
         // Flatten directory entries in Red-Black (black-only sorted) BST layout.
         let mut dir_entries: Vec<FlatDirNode> = Vec::new();
@@ -550,6 +551,7 @@ struct FlatDirNode {
     data: Vec<u8>,
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn flatten_storage(storage: &CfbStorage, obj_type: u8, out: &mut Vec<FlatDirNode>) -> u32 {
     let my_sid = out.len() as u32;
     out.push(FlatDirNode {
@@ -621,6 +623,7 @@ fn link_balanced_bst(sids: &[u32], out: &mut [FlatDirNode]) -> u32 {
     sid
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn alloc_regular_chain(data: &[u8], regular_sectors: &mut Vec<Vec<u8>>, fat: &mut Vec<u32>) -> u32 {
     if data.is_empty() {
         return ENDOFCHAIN;
@@ -695,7 +698,9 @@ impl MsgDocument {
             .or_else(|| props.get(&0x0039_0040).and_then(|&v| filetime_to_datetime(v)))
             .or_else(|| props.get(&0x3007_0040).and_then(|&v| filetime_to_datetime(v)));
 
+        #[allow(clippy::cast_possible_truncation)]
         let flags = props.get(&0x0E07_0003).map(|&v| v as u32).unwrap_or(1);
+        #[allow(clippy::cast_possible_truncation)]
         let importance = match props.get(&0x0017_0003).map(|&v| v as u32).unwrap_or(1) {
             2 => Importance::High,
             0 => Importance::Low,
@@ -711,6 +716,7 @@ impl MsgDocument {
             if name.starts_with("__recip_version1.0_") {
                 let rprops =
                     parse_msg_properties_stream(sub.streams.get("__properties_version1.0").map(Vec::as_slice), 8);
+                #[allow(clippy::cast_possible_truncation)]
                 let rtype = rprops.get(&0x0C15_0003).map(|&v| v as u32).unwrap_or(1);
                 let dname = read_substg_string(sub, "3001").unwrap_or_default();
                 let email = read_substg_string(sub, "39FE")
@@ -734,6 +740,7 @@ impl MsgDocument {
             } else if name.starts_with("__attach_version1.0_") {
                 let aprops =
                     parse_msg_properties_stream(sub.streams.get("__properties_version1.0").map(Vec::as_slice), 8);
+                #[allow(clippy::cast_possible_truncation)]
                 let aflags = aprops.get(&0x3714_0003).map(|&v| v as u32).unwrap_or(0);
                 let filename = read_substg_string(sub, "3707")
                     .or_else(|| read_substg_string(sub, "3704"))
@@ -917,8 +924,9 @@ pub fn build_msg_cfb_bytes(msg: &EmailMessage) -> Vec<u8> {
 
     // Root __properties_version1.0 (32-byte header + 16-byte fixed property entries)
     let mut props_stream = vec![0u8; 32];
-    props_stream[8..12].copy_from_slice(&(msg.to.len() as u32 + msg.cc.len() as u32).to_le_bytes());
-    props_stream[12..16].copy_from_slice(&(msg.attachments.len() as u32).to_le_bytes());
+    let recip_count = u32::try_from(msg.to.len().saturating_add(msg.cc.len())).unwrap_or(u32::MAX);
+    props_stream[8..12].copy_from_slice(&recip_count.to_le_bytes());
+    props_stream[12..16].copy_from_slice(&u32::try_from(msg.attachments.len()).unwrap_or(u32::MAX).to_le_bytes());
     let ft = datetime_to_filetime(msg.date);
     push_msg_prop(&mut props_stream, 0x0E06_0040, ft);
     push_msg_prop(&mut props_stream, 0x0039_0040, ft);
@@ -1029,6 +1037,7 @@ fn push_msg_prop(buf: &mut Vec<u8>, tag: u32, val: u64) {
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
 

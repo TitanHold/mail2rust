@@ -530,7 +530,7 @@ fn cfb_filetime(ft: u64) -> Option<DateTime<Utc>> {
     }
     let ticks = ft - EPOCH_DIFF;
     let secs = i64::try_from(ticks / 10_000_000).ok()?;
-    let nsecs = ((ticks % 10_000_000) * 100) as u32;
+    let nsecs = u32::try_from((ticks % 10_000_000) * 100).unwrap_or(0);
     Utc.timestamp_opt(secs, nsecs).single()
 }
 
@@ -554,14 +554,14 @@ mod tests {
             }
             sectors.push(s);
             fat.push(if i + 1 < payload_sectors {
-                (i + 1) as u32
+                u32::try_from(i + 1).unwrap()
             } else {
                 ENDOFCHAIN
             });
         }
 
         // Directory sector: Root Entry (sid 0) + __substg1.0_0037001F (sid 1)
-        let dir_sect = sectors.len() as u32;
+        let dir_sect = u32::try_from(sectors.len()).unwrap();
         let mut dir = vec![0u8; 512];
         let write_entry = |buf: &mut [u8], sid: usize, name: &str, obj_type: u8, child: u32, start: u32, size: u32| {
             let base = sid * 128;
@@ -569,7 +569,7 @@ mod tests {
             utf16.extend_from_slice(&[0, 0]);
             let copy_len = utf16.len().min(64);
             buf[base..base + copy_len].copy_from_slice(&utf16[..copy_len]);
-            buf[base + 0x40..base + 0x42].copy_from_slice(&(copy_len as u16).to_le_bytes());
+            buf[base + 0x40..base + 0x42].copy_from_slice(&u16::try_from(copy_len).unwrap().to_le_bytes());
             buf[base + 0x42] = obj_type;
             buf[base + 0x43] = 1;
             buf[base + 0x44..base + 0x48].copy_from_slice(&NOSTREAM.to_le_bytes());
@@ -586,13 +586,13 @@ mod tests {
             2,
             NOSTREAM,
             0,
-            (payload_sectors * 512) as u32,
+            u32::try_from(payload_sectors * 512).unwrap(),
         );
         sectors.push(dir);
         fat.push(ENDOFCHAIN);
 
         // FAT sector
-        let fat_sect = sectors.len() as u32;
+        let fat_sect = u32::try_from(sectors.len()).unwrap();
         fat.push(0xFFFF_FFFD); // FATSECT
         while !fat.len().is_multiple_of(128) {
             fat.push(FREESECT);

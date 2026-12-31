@@ -11,7 +11,7 @@ impl Win32App {
 
     fn layout_active_tab_page(&self, active_idx: u32) {
         for (i, pg) in self.tab_pages.iter().enumerate() {
-            if i as u32 != active_idx {
+            if i != active_idx as usize {
                 let _ = pg.hwnd().ShowWindow(co::SW::HIDE);
             }
         }
@@ -256,9 +256,9 @@ impl Win32App {
             st.folders
                 .iter()
                 .position(|f| f.name == st.active_folder)
-                .map(|i| i + 1)
+                .and_then(|i| u32::try_from(i + 1).ok())
                 .unwrap_or(0)
-        } as u32;
+        };
         drop(st);
 
         self.suppress_sync.store(true, Ordering::SeqCst);
@@ -1401,10 +1401,10 @@ impl Win32App {
                 app.refresh_message_list();
             }),
         );
-        for tab_idx in 0..7u32 {
+        for tab_idx in 0..7u16 {
             wire_menu(
-                IDM_TAB_BASE + tab_idx as u16,
-                Box::new(move |app| app.select_tab_index(tab_idx)),
+                IDM_TAB_BASE + tab_idx,
+                Box::new(move |app| app.select_tab_index(u32::from(tab_idx))),
             );
         }
         wire_menu(

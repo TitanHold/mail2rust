@@ -391,8 +391,9 @@ pub fn build_synthetic_oab_v4() -> Vec<u8> {
 pub fn build_synthetic_pe_dll(signed: bool) -> Vec<u8> {
     let mut pe = vec![0u8; 512];
     pe[0..2].copy_from_slice(b"MZ");
-    let e_lfanew = 0x80usize;
-    pe[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+    let e_lfanew = 0x80u32;
+    pe[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+    let e_lfanew = e_lfanew as usize;
     pe[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
     // Optional header at e_lfanew + 24
     let opt = e_lfanew + 24;

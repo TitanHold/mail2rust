@@ -834,7 +834,7 @@ fn connect_tcp_with_timeout_policy(
         if remaining.is_zero() {
             break;
         }
-        let remaining_addrs = (addrs.len() - idx) as u32;
+        let remaining_addrs = u32::try_from(addrs.len() - idx).unwrap_or(u32::MAX);
         let per_try = (remaining / remaining_addrs)
             .max(Duration::from_millis(250))
             .min(remaining);

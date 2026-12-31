@@ -204,7 +204,7 @@ mod tests {
                 .start_file("com.microsoft.__Messages/Inbox/message_bomb.xml", options)
                 .expect("start_file");
             let chunk = vec![b'A'; 64 * 1024];
-            let target = (MAX_OLM_ENTRY_BYTES as usize) + 64 * 1024;
+            let target = usize::try_from(MAX_OLM_ENTRY_BYTES).unwrap() + 64 * 1024;
             let mut written = 0;
             while written < target {
                 writer.write_all(&chunk).expect("write_all");

@@ -205,8 +205,8 @@ pub fn build_uncompressed_oab_v4(entries: &[OabEntry]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&OAB_UNCOMPRESSED_V4_MAGIC.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes()); // ulSerial
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes()); // ulTotRecs
-    out.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(entries.len()).unwrap_or(u32::MAX).to_le_bytes()); // ulTotRecs
+    out.extend_from_slice(&u32::try_from(tags.len()).unwrap_or(u32::MAX).to_le_bytes());
     for tag in tags {
         out.extend_from_slice(&tag.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -233,7 +233,7 @@ pub fn build_uncompressed_oab_v4(entries: &[OabEntry]) -> Vec<u8> {
             }
         }
         let rec_len = 1 + body.len();
-        out.extend_from_slice(&(rec_len as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(rec_len).unwrap_or(u32::MAX).to_le_bytes());
         out.push(mask);
         out.extend_from_slice(&body);
     }
@@ -319,7 +319,7 @@ mod tests {
 
         // Record: bitmask (both props present: 0xC0) + 5-byte varint encoding u32::MAX (0x84, 0xFF, 0xFF, 0xFF, 0xFF)
         let rec_body = [0xC0u8, 0x84, 0xFF, 0xFF, 0xFF, 0xFF];
-        varint_buf.extend_from_slice(&(rec_body.len() as u32).to_le_bytes());
+        varint_buf.extend_from_slice(&u32::try_from(rec_body.len()).unwrap().to_le_bytes());
         varint_buf.extend_from_slice(&rec_body);
         let parsed = parse_oab_bytes(&varint_buf).expect("huge binary varint must not overflow");
         assert!(parsed.is_empty());

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression fixture: a genuine Outlook message-store property context
 //! captured from a real Outlook 2024 PST (BID 0x1E76B08).
 //! Conformant BTH/B5 layout with 32-byte-aligned value references.

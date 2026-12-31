@@ -60,7 +60,7 @@ impl<W: Write + Seek> PstWriter<W> {
         );
         // Reserve initial space up to DATA_START_OFFSET (0x4800 = 18,432 bytes)
         // for HEADER, AMap (0x4400..0x4600), and PMap (0x4600..0x4800)
-        let init_buf = vec![0u8; DATA_START_OFFSET as usize];
+        let init_buf = vec![0u8; usize::try_from(DATA_START_OFFSET).unwrap_or(0x4800)];
         writer.seek(SeekFrom::Start(0))?;
         writer.write_all(&init_buf)?;
 
@@ -381,9 +381,12 @@ impl<W: Write + Seek> PstWriter<W> {
             ));
         }
         let chunks: Vec<&[u8]> = blob.chunks(CHUNK).collect();
-        pc.add_u32(PR_MAIL2RUST_PRESERVED_COUNT, chunks.len() as u32);
+        pc.add_u32(
+            PR_MAIL2RUST_PRESERVED_COUNT,
+            u32::try_from(chunks.len()).unwrap_or(u32::MAX),
+        );
         for (i, chunk) in chunks.iter().enumerate() {
-            pc.add_binary(mail2rust_chunk_tag(i as u32), chunk);
+            pc.add_binary(mail2rust_chunk_tag(u32::try_from(i).unwrap_or(u32::MAX)), chunk);
         }
 
         let data = pc.serialize()?;
@@ -428,12 +431,13 @@ impl<W: Write + Seek> PstWriter<W> {
         if !msg.attachments.is_empty() {
             let mut att_tc = TableContext::default();
             for (idx, att) in msg.attachments.iter().enumerate() {
-                let att_num = idx as u32;
+                let att_num = u32::try_from(idx).unwrap_or(u32::MAX);
                 let att_nid = ((att_num + 1) << 5) | (NID_TYPE_ATTACHMENT as u32);
                 let mut att_pc = PropertyContext::new();
                 att_pc.add_u32(PR_ATTACH_NUM, att_num);
                 att_pc.add_u32(PR_ATTACH_METHOD, 1); // ATTACH_BY_VALUE
-                att_pc.add_u32(PR_ATTACH_SIZE, att.data.len() as u32);
+                let att_size = u32::try_from(att.data.len()).unwrap_or(u32::MAX);
+                att_pc.add_u32(PR_ATTACH_SIZE, att_size);
                 att_pc.add_string_w(PR_ATTACH_FILENAME_W, &att.filename);
                 att_pc.add_string_w(PR_ATTACH_LONG_FILENAME_W, &att.filename);
                 att_pc.add_string_w(PR_ATTACH_MIME_TAG_W, &att.mime_type);
@@ -450,7 +454,7 @@ impl<W: Write + Seek> PstWriter<W> {
 
                 let mut row_props = HashMap::new();
                 row_props.insert(PR_ATTACH_NUM, att_num.to_le_bytes().to_vec());
-                row_props.insert(PR_ATTACH_SIZE, (att.data.len() as u32).to_le_bytes().to_vec());
+                row_props.insert(PR_ATTACH_SIZE, att_size.to_le_bytes().to_vec());
                 let fname_w: Vec<u8> = att
                     .filename
                     .encode_utf16()
@@ -589,7 +593,8 @@ impl<W: Write + Seek> PstWriter<W> {
         let pad_nbt = (PST_PAGE_SIZE as u64 - (self.current_offset % PST_PAGE_SIZE as u64)) % PST_PAGE_SIZE as u64;
         if pad_nbt > 0 {
             self.writer.seek(SeekFrom::Start(self.current_offset))?;
-            self.writer.write_all(&vec![0u8; pad_nbt as usize])?;
+            self.writer
+                .write_all(&vec![0u8; usize::try_from(pad_nbt).unwrap_or(0)])?;
             self.current_offset += pad_nbt;
         }
 
@@ -613,7 +618,7 @@ impl<W: Write + Seek> PstWriter<W> {
                 // dwPadding
             }
 
-            page[488] = chunk.len() as u8; // cEnt
+            page[488] = u8::try_from(chunk.len()).unwrap_or(u8::MAX); // cEnt
             page[489] = 15; // cEntMax
             page[490] = 32; // cbEnt
             page[491] = 0; // cLevel = 0 (leaf)
@@ -643,7 +648,7 @@ impl<W: Write + Seek> PstWriter<W> {
                     page[base + 16..base + 24].copy_from_slice(&child_offset.to_le_bytes());
                 }
 
-                page[488] = chunk.len() as u8;
+                page[488] = u8::try_from(chunk.len()).unwrap_or(u8::MAX);
                 page[489] = 20;
                 page[490] = 24;
                 page[491] = nbt_level;
@@ -671,7 +676,8 @@ impl<W: Write + Seek> PstWriter<W> {
         let pad_bbt = (PST_PAGE_SIZE as u64 - (self.current_offset % PST_PAGE_SIZE as u64)) % PST_PAGE_SIZE as u64;
         if pad_bbt > 0 {
             self.writer.seek(SeekFrom::Start(self.current_offset))?;
-            self.writer.write_all(&vec![0u8; pad_bbt as usize])?;
+            self.writer
+                .write_all(&vec![0u8; usize::try_from(pad_bbt).unwrap_or(0)])?;
             self.current_offset += pad_bbt;
         }
 
@@ -689,13 +695,13 @@ impl<W: Write + Seek> PstWriter<W> {
                 let base = idx * 24;
                 page[base..base + 8].copy_from_slice(&bid.to_le_bytes());
                 page[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
-                page[base + 16..base + 18].copy_from_slice(&(*len as u16).to_le_bytes());
+                page[base + 16..base + 18].copy_from_slice(&u16::try_from(*len).unwrap_or(u16::MAX).to_le_bytes());
                 page[base + 18..base + 20].copy_from_slice(&1u16.to_le_bytes()); // cRef = 1
                 page[base + 20..base + 24].copy_from_slice(&0u32.to_le_bytes());
                 // dwPadding = 0
             }
 
-            page[488] = chunk.len() as u8;
+            page[488] = u8::try_from(chunk.len()).unwrap_or(u8::MAX);
             page[489] = 20;
             page[490] = 24;
             page[491] = 0;
@@ -725,7 +731,7 @@ impl<W: Write + Seek> PstWriter<W> {
                     page[base + 16..base + 24].copy_from_slice(&child_offset.to_le_bytes());
                 }
 
-                page[488] = chunk.len() as u8;
+                page[488] = u8::try_from(chunk.len()).unwrap_or(u8::MAX);
                 page[489] = 20;
                 page[490] = 24;
                 page[491] = bbt_level;
@@ -753,7 +759,7 @@ impl<W: Write + Seek> PstWriter<W> {
 
         // 5. Write AMap Page at 0x4400
         let mut amap_page = vec![0u8; PST_PAGE_SIZE];
-        let blocks_alloc = (file_len / 64) as usize;
+        let blocks_alloc = usize::try_from(file_len / 64).unwrap_or(usize::MAX);
         let full_amap_bytes = (blocks_alloc / 8).min(PST_PAGE_DATA_SIZE);
         for b in &mut amap_page[0..full_amap_bytes] {
             *b = 0xFF;
@@ -771,7 +777,7 @@ impl<W: Write + Seek> PstWriter<W> {
 
         // 6. Write PMap Page at 0x4600
         let mut pmap_page = vec![0u8; PST_PAGE_SIZE];
-        let pages_alloc = (file_len / PST_PAGE_SIZE as u64) as usize;
+        let pages_alloc = usize::try_from(file_len / PST_PAGE_SIZE as u64).unwrap_or(usize::MAX);
         let full_pmap_bytes = (pages_alloc / 8).min(PST_PAGE_DATA_SIZE);
         for b in &mut pmap_page[0..full_pmap_bytes] {
             *b = 0xFF;

@@ -67,6 +67,8 @@ guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 
 thiserror = "2.0"
 winreg = "0.56"
+zerocopy = { version = "0.8.63", features = ["derive"] }
+proptest = "1.12.0"
 
 [profile.dev.package.clap]
 opt-level = 2
@@ -84,5 +86,13 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+ptr_as_ptr = "deny"
+borrow_as_ptr = "deny"
+cast_possible_truncation = "warn"

@@ -83,6 +83,7 @@ impl Nk2RawProperty {
 
     pub fn as_i32(&self) -> Option<i32> {
         match &self.value {
+            #[allow(clippy::cast_possible_truncation)]
             Nk2PropValue::Inline(v) => Some(*v as i32),
             _ => None,
         }
@@ -360,10 +361,10 @@ impl Nk2Archive {
         out.extend_from_slice(&NK2_MAGIC.to_le_bytes());
         out.extend_from_slice(&self.meta_major.to_le_bytes());
         out.extend_from_slice(&self.meta_minor.to_le_bytes());
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(self.entries.len()).unwrap_or(u32::MAX).to_le_bytes());
 
         for entry in &self.entries {
-            out.extend_from_slice(&(entry.raw_props.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(entry.raw_props.len()).unwrap_or(u32::MAX).to_le_bytes());
             for p in &entry.raw_props {
                 out.extend_from_slice(&p.prop_type.to_le_bytes());
                 out.extend_from_slice(&p.prop_id.to_le_bytes());
@@ -378,15 +379,15 @@ impl Nk2Archive {
                 match &p.value {
                     Nk2PropValue::Inline(_) => {}
                     Nk2PropValue::String8(b) | Nk2PropValue::Unicode(b) | Nk2PropValue::Binary(b) => {
-                        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&u32::try_from(b.len()).unwrap_or(u32::MAX).to_le_bytes());
                         out.extend_from_slice(b);
                     }
                     Nk2PropValue::MultiString8(items)
                     | Nk2PropValue::MultiUnicode(items)
                     | Nk2PropValue::MultiBinary(items) => {
-                        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&u32::try_from(items.len()).unwrap_or(u32::MAX).to_le_bytes());
                         for item in items {
-                            out.extend_from_slice(&(item.len() as u32).to_le_bytes());
+                            out.extend_from_slice(&u32::try_from(item.len()).unwrap_or(u32::MAX).to_le_bytes());
                             out.extend_from_slice(item);
                         }
                     }
@@ -957,7 +958,11 @@ impl ActionCommand for Nk2EditCommand {
         let mut added = 0usize;
         if let Some(email) = args.get("add_email").and_then(Value::as_str) {
             let name = args.get("add_name").and_then(Value::as_str).unwrap_or(email);
-            let weight = args.get("set_weight").and_then(Value::as_i64).unwrap_or(100) as i32;
+            let weight = args
+                .get("set_weight")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(100);
             archive.add_entry(Nk2Entry::new_smtp(name, email, weight));
             added += 1;
         }
@@ -976,7 +981,7 @@ impl ActionCommand for Nk2EditCommand {
             args.get("set_weight_email").and_then(Value::as_str),
             args.get("set_weight").and_then(Value::as_i64),
         ) {
-            weights_updated = archive.update_weight(em, w as i32);
+            weights_updated = archive.update_weight(em, i32::try_from(w).unwrap_or(i32::MAX));
         }
 
         if let Some(merge_path) = args.get("merge").and_then(Value::as_str) {
@@ -1121,8 +1126,15 @@ pub(crate) fn query_provider_to_json(provider: &dyn TableProvider, args: &Value)
         Some(f) if !f.trim().is_empty() => Some(guap_table::GuapQuery::parse_filter(f)?),
         _ => None,
     };
-    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let limit = args.get("limit").and_then(Value::as_u64).map(|n| n.max(1) as usize);
+    let offset = args
+        .get("offset")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| usize::try_from(n.max(1)).unwrap_or(usize::MAX));
     let data = provider.query(&TableQuery {
         filter,
         sort: Vec::new(),
