@@ -320,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in GzEncoder drop")]
     fn test_archive_gz_rejects_oversized_decompression_bomb() {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder
@@ -337,6 +338,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "upstream zlib-rs 0.6.8 Tree Borrows diagnostic in GzEncoder drop")]
     fn test_archive_sanitizes_traversal_folder_segments() {
         let eml = b"From: a@example.com\r\nSubject: Traversal\r\n\r\nSafe body";
         let archive = build_zip(&[
