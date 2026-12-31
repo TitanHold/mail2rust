@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Status: Active Development — Not Ready for Public Use.** This project is under active pre-release development; APIs, CLI flags, schemas, and packaging may change without notice.
 
-Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a **100% pure-Rust `[MS-PST]` container engine, universal mailbox migration suite, forensic eDiscovery toolkit, dual desktop studio (`WinSafe Win32` + `Iced 0.14`), CLI orchestrator, and Model Context Protocol (MCP) server**.
+Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a **100% pure-Rust `[MS-PST]` container engine, universal mailbox migration suite, forensic eDiscovery toolkit, Iced 0.14 desktop studio (`tiny-skia`), CLI orchestrator, and Model Context Protocol (MCP) server**.
 
 - **Repository:** <https://github.com/TitanHold/mail2rust>
 - **Ecosystem Hub:** <https://guap.ca/mail2rust/> (part of the GUAP ecosystem)
@@ -17,9 +17,9 @@ Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a *
 
 - **Initial v1 Alpha Release (`2026.12.20-08e7`)**: [Mail2Rust v1 Alpha (2026.12.20-08e7)](https://github.com/TitanHold/mail2rust/releases/tag/2026.12.20-08e7) *(Windows `x86_64` static CRT + Linux `x86_64`; macOS not currently supported; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
 
-| Native Win32 (`mail2rust-win32.exe`) | Cross-Platform Iced 0.14 (`mail2rust-iced`) |
-| :---: | :---: |
-| ![mail2rust Win32 GUI](https://raw.githubusercontent.com/TitanHold/mail2rust/main/docs/screenshots/mail2rust-win32.png) | ![mail2rust Iced GUI](https://raw.githubusercontent.com/TitanHold/mail2rust/main/docs/screenshots/mail2rust-iced.png) |
+| Cross-Platform Iced 0.14 (`mail2rust-iced`, `tiny-skia`) |
+| :---: |
+| ![mail2rust Iced GUI](https://raw.githubusercontent.com/TitanHold/mail2rust/main/docs/screenshots/mail2rust-iced.png) |
 <!-- GUAP-ALPHA-END -->
 
 ---
@@ -27,12 +27,12 @@ Welcome to the official documentation hub for **`mail2rust` (`v3.5.0`)** — a *
 ## `*2rust` Architecture & Tooling Reference
 
 ### Getting Started & Architecture
-* **[Workspace Architecture](Architecture)**: 13-crate dependency graph (`mail2rust-outlook` + `guap-kit`), streaming ingestion pipeline, `[MS-PST]` NDB/LTP engine, and dual-GUI structure.
-* **[Building, Testing & CI/CD](Building-Testing-and-CI-CD)**: Rust `1.92+` toolchain setup, platform dependencies, 13-crate workspace test suites, `cargo-deny`, CodeQL, and Policy G10 GitHub Actions CI/Release workflows.
+* **[Workspace Architecture](Architecture)**: 12-crate dependency graph (`mail2rust-outlook` + `guap-kit`), streaming ingestion pipeline, `[MS-PST]` NDB/LTP engine, and Iced 0.14 GUI structure.
+* **[Building, Testing & CI/CD](Building-Testing-and-CI-CD)**: Rust `1.92+` toolchain setup, platform dependencies, 12-crate workspace test suites, `cargo-deny`, CodeQL, and Policy G10 GitHub Actions CI/Release workflows.
 
-### Desktop GUIs, Security & Reference
-* **[Dual-GUI Guide (Win32 & Iced)](Dual-GUI-Guide)**: Native Win32 (`mail2rust-win32` on `winsafe 0.0.29`) and cross-platform Iced (`mail2rust-iced` on `iced 0.14`) feature walkthrough.
-* **[GUI Framework Decision & Comparison](GUI-Framework-Decision-and-Comparison)**: Tradeoffs between WinSafe Win32 and Iced 0.14 for elevated/RDP stability and cross-platform UI parity.
+### Desktop GUI, Security & Reference
+* **[Desktop GUI Guide (Iced 0.14)](Dual-GUI-Guide)**: Cross-platform Iced (`mail2rust-iced` on `iced 0.14` / `tiny-skia`) feature walkthrough.
+* **[GUI Framework Decision & Comparison](GUI-Framework-Decision-and-Comparison)**: Rationale for consolidating onto Iced 0.14 (`tiny-skia`) for elevated/RDP stability, `#![forbid(unsafe_code)]`, and cross-platform UI parity.
 * **[Security & Stability Considerations](Security-and-Stability)**: `#![forbid(unsafe_code)]` across core/domain crates, archive traversal protection, OAuth2 PKCE loopback handling, and MSVC binary hardening.
 * **[CLI Reference](CLI-Reference)**: Global flags, two-stage `Ctrl+C` handler, and all 22 `mail2rust` subcommands.
 * **[MCP Server Guide](MCP-Server-Guide)**: Consolidated JSON-RPC 2.0 `stdio` setup (`mcp.json`, Smithery), `ReadOnlyOnly` (`-32003` before `-32602` schema validation) / `--dry-run-only` / `--allow-mutating` policy gates, `guap/rollback` compensating restore, all 15 MCP tools (`8` read-only + `7` mutating), and end-to-end agent walkthrough.

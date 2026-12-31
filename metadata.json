@@ -1,13 +1,12 @@
 {
   "name": "Mail2Rust Studio Desktop",
   "version": "3.5.0",
-  "description": "Universal offline email and mailbox migration suite in pure Rust with zero-Outlook PST generation, forensic eDiscovery, dual Win32/Iced desktop GUIs, and stdio MCP server.",
+  "description": "Universal offline email and mailbox migration suite in pure Rust with zero-Outlook PST generation, forensic eDiscovery, Iced 0.14 desktop GUI, and stdio MCP server.",
   "repository": "https://github.com/TitanHold/mail2rust",
   "homepage": "https://guap.ca/mail2rust/",
   "license": "Apache-2.0",
   "binaries": [
     "mail2rust",
-    "mail2rust-win32",
     "mail2rust-iced",
     "mail2rust-mcp"
   ],
@@ -17,7 +16,7 @@
     "15+ mailbox formats, IMAP/TLS, IMAP-to-IMAP sync & JMAP RFC 8620/8621",
     "Outlook & Office diagnostics (AutoComplete .NK2, attachments, comms stats, contacts, add-ins)",
     "Forensic Bates stamping, SHA-256 Merkle roots & eDiscovery regex search",
-    "Native Win32 (WinSafe) & Iced 0.14 dual GUIs",
+    "Cross-platform Iced 0.14 GUI (tiny-skia)",
     "15-tool MCP JSON-RPC stdio server with read-only/mutating policy gates"
   ],
   "mcp_tools_count": 15,

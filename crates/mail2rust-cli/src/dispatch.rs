@@ -40,37 +40,22 @@ pub(super) fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     info!(version = env!("CARGO_PKG_VERSION"), "Mail2Rust Engine Initialized");
 
     match command {
-        Commands::Gui { path, iced, sample } => {
-            println!("Launching Mail2Rust Studio (Pure-Rust native GUI)...");
+        Commands::Gui { path, iced: _, sample } => {
+            println!("Launching Mail2Rust Studio (Pure-Rust Iced 0.14 GUI)...");
             let current_exe = std::env::current_exe().unwrap_or_default();
             let parent_dir = current_exe.parent().unwrap_or(Path::new(""));
 
-            let win32_name = "mail2rust-win32.exe";
             let iced_name = if cfg!(windows) {
                 "mail2rust-iced.exe"
             } else {
                 "mail2rust-iced"
             };
 
-            let target_path = if cfg!(windows) && !*iced {
-                let win32_candidate = parent_dir.join(win32_name);
-                let iced_candidate = parent_dir.join(iced_name);
-                if win32_candidate.exists() || !iced_candidate.exists() {
-                    if win32_candidate.exists() {
-                        win32_candidate
-                    } else {
-                        PathBuf::from(win32_name)
-                    }
-                } else {
-                    iced_candidate
-                }
+            let iced_candidate = parent_dir.join(iced_name);
+            let target_path = if iced_candidate.exists() {
+                iced_candidate
             } else {
-                let iced_candidate = parent_dir.join(iced_name);
-                if iced_candidate.exists() {
-                    iced_candidate
-                } else {
-                    PathBuf::from(iced_name)
-                }
+                PathBuf::from(iced_name)
             };
 
             let mut cmd = std::process::Command::new(&target_path);

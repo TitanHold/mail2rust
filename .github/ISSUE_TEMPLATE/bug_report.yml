@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in the Win32 GUI, Iced GUI, CLI, MCP server, or mailbox/[MS-PST] parsers
+description: Report a bug in the Iced GUI, CLI, MCP server, or mailbox/[MS-PST] parsers
 title: "[Bug]: "
 labels: ["bug"]
 assignees: ["adpaolucci"]
@@ -9,8 +9,7 @@ body:
     attributes:
       label: Component / Binary
       options:
-        - mail2rust-win32 (Native WinSafe Win32 GUI)
-        - mail2rust-iced (Cross-platform Iced GUI)
+        - mail2rust-iced (Cross-platform Iced 0.14 GUI)
         - mail2rust (CLI)
         - mail2rust-mcp (MCP Server)
         - mail2rust-core / pst / eml / mbox / filter / forensics / sync / imap

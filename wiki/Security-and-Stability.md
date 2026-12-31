@@ -4,9 +4,8 @@
 
 ## 1. Memory Safety & `#![forbid(unsafe_code)]`
 
-12 of the 13 crates in `mail2rust` compile with **`#![forbid(unsafe_code)]`**:
+All 12 crates in `mail2rust` compile with **`#![forbid(unsafe_code)]`**:
 - `mail2rust-core`, `mail2rust-pst`, `mail2rust-eml`, `mail2rust-mbox`, `mail2rust-filter`, `mail2rust-forensics`, `mail2rust-sync`, `mail2rust-imap`, `mail2rust-outlook`, `mail2rust-mcp`, `mail2rust-cli`, and `mail2rust-iced`.
-- `unsafe` is strictly isolated to `mail2rust-win32` for native Win32 Common Control (`winsafe`) windowing and Vista+ COM dialog handles.
 
 ---
 
@@ -34,7 +33,7 @@
 
 `mail2rust` implements the four TitanHold Rust hardening, verification, supply-chain, and UI consolidation pillars documented in [`guap-kit/docs/RUST_HARDENING_STANDARDS.md`](https://github.com/TitanHold/guap-kit/blob/main/docs/RUST_HARDENING_STANDARDS.md) and [`guap-kit/docs/WIN32_UI_REMOVAL_PLAN.md`](https://github.com/TitanHold/guap-kit/blob/main/docs/WIN32_UI_REMOVAL_PLAN.md):
 
-1. **Workspace Lints, `#![forbid(unsafe_code)]` & `zerocopy` NDB Headers**: Root `[workspace.lints]` enforces `unsafe_op_in_unsafe_fn = "deny"`, `unused_must_use = "deny"`, `undocumented_unsafe_blocks = "deny"`, `multiple_unsafe_ops_per_block = "deny"`, `ptr_as_ptr = "deny"`, `borrow_as_ptr = "deny"`, and `cast_possible_truncation = "warn"` across all workspace crates. All 12 non-Win32 crates (including `mail2rust-pst` and pure-Rust test targets) enforce `#![forbid(unsafe_code)]`, and `mail2rust-pst` maps MS-PST headers and trailers (`PstHeaderRaw`, `BtreePageTrailerRaw`, `BtreePageTrailerAnsiRaw`) with `zerocopy` (`0.8.63`) checked derives.
+1. **Workspace Lints, `#![forbid(unsafe_code)]` & `zerocopy` NDB Headers**: Root `[workspace.lints]` enforces `unsafe_op_in_unsafe_fn = "deny"`, `unused_must_use = "deny"`, `undocumented_unsafe_blocks = "deny"`, `multiple_unsafe_ops_per_block = "deny"`, `ptr_as_ptr = "deny"`, `borrow_as_ptr = "deny"`, and `cast_possible_truncation = "warn"` across all workspace crates. All 12 workspace crates (including `mail2rust-pst`, `mail2rust-iced`, and pure-Rust test targets) enforce `#![forbid(unsafe_code)]`, and `mail2rust-pst` maps MS-PST headers and trailers (`PstHeaderRaw`, `BtreePageTrailerRaw`, `BtreePageTrailerAnsiRaw`) with `zerocopy` (`0.8.63`) checked derives.
 2. **Property Testing, Nextest & Miri Deep Verification**: `mail2rust-pst` exercises `proptest` (`1.12.0`) in `proptest_pst.rs` (`cyclic_crypt` and `permute_bytes`/`depermute_bytes` involutions plus NDB/LTP/`PstReader` no-panic checks). `.config/nextest.toml` and `.github/workflows/verify.yml` execute `cargo nextest run --profile ci --workspace --locked` across Windows and Linux plus `cargo miri test --locked` (`MIRIFLAGS="-Zmiri-tree-borrows"`) across pure-Rust crates (`core`, `pst`, `eml`, `mbox`, `filter`, `forensics`, `sync`, `outlook`, `mcp`).
 3. **Supply-Chain & Policy Hardening**: Enforces `cargo deny --locked check advisories bans licenses sources`, 40-character SHA-pinned GitHub Actions with `permissions: contents: read`, MSVC `/STACK:16777216` + CFG + `/CETCOMPAT`, and offline `default-src 'none'` HTML index CSP.
-4. **UI Consolidation Roadmap (`iced` / `tiny-skia`)**: `mail2rust-iced` provides the `#![forbid(unsafe_code)]` cross-platform Iced `0.14` (`tiny-skia`) interface aligned with the ecosystem `WIN32_UI_REMOVAL_PLAN.md` consolidation blueprint.
+4. **UI Consolidation (`iced` / `tiny-skia`)**: `mail2rust-iced` provides the unified `#![forbid(unsafe_code)]` cross-platform Iced `0.14` (`tiny-skia`) interface following completion of the ecosystem `WIN32_UI_REMOVAL_PLAN.md` consolidation.

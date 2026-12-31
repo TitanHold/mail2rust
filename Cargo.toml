@@ -9,7 +9,6 @@ members = [
     "crates/mail2rust-sync",
     "crates/mail2rust-imap",
     "crates/mail2rust-cli",
-    "crates/mail2rust-win32",
     "crates/mail2rust-iced",
     "crates/mail2rust-mcp",
     "crates/mail2rust-outlook",
@@ -44,7 +43,6 @@ zip = { version = "9.8", default-features = false, features = ["deflate"] }
 ctrlc = "3.4"
 rfd = "0.18"
 arboard = "3.6"
-winsafe = { version = "0.0.29", features = ["gui", "shell"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "tokio", "image-without-codecs", "linux-theme-detection", "x11", "wayland"] }
 tempfile = "3.17"
 
@@ -62,7 +60,6 @@ mail2rust-outlook = { path = "crates/mail2rust-outlook" }
 guap-table = { path = "../guap-kit/crates/guap-table" }
 guap-export = { path = "../guap-kit/crates/guap-export" }
 guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
-guap-gui-win32 = { path = "../guap-kit/crates/guap-gui-win32", default-features = false }
 guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 
 thiserror = "2.0"

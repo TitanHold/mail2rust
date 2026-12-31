@@ -16,7 +16,7 @@ winget validate --manifest .\packaging\winget\manifests\t\TitanHold\mail2rust\3.
 wingetcreate submit .\packaging\winget\manifests\t\TitanHold\mail2rust\3.5.0
 ```
 
-Installed portable command aliases: `mail2rust`, `mail2rust-win32`, `mail2rust-iced`, `mail2rust-mcp`.
+Installed portable command aliases: `mail2rust`, `mail2rust-iced`, `mail2rust-mcp`.
 
 ## 2. Homebrew (`Linux`; macOS is currently not supported for the time being)
 
