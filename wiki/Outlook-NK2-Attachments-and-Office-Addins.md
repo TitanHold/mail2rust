@@ -1,6 +1,6 @@
 # Outlook `.NK2` AutoComplete, Attachments, Stats, Contacts & Office Add-Ins
 
-In `mail2rust v3.5.0`, the **`mail2rust-outlook`** workspace crate adds dedicated pure-Rust Outlook desktop forensic and administrative modules backed by **`guap-kit`** (`guap-table`, `guap-export`, `guap-mcp`), bringing the suite to **13 workspace crates**, **22 CLI subcommands**, and **15 MCP agent tools**.
+In `mail2rust v3.5.0`, the **`mail2rust-outlook`** workspace crate adds dedicated pure-Rust Outlook desktop forensic and administrative modules backed by **`guap-kit`** (`guap-table`, `guap-export`, `guap-mcp`), bringing the suite to **12 workspace crates**, **22 CLI subcommands**, and **15 MCP agent tools**.
 
 ---
 
